@@ -27,9 +27,9 @@ EXPECTED_LEGS = (
 )
 
 # Windows CPython 把这些模块静态链接进 python312.dll，包内运行时没有对应的 Lib
-# 文件可要求。Linux 构建把 math 与 zlib 做成共享模块，所以宿主机的
+# 文件可要求。Linux 构建把 array、math 与 zlib 做成共享模块，所以宿主机的
 # sys.builtin_module_names 代表不了 Windows 运行时实际内置的模块。
-WINDOWS_BUILTINS = {"math", "zlib"}
+WINDOWS_BUILTINS = {"array", "math", "zlib"}
 
 
 def read(*parts):
