@@ -22,6 +22,7 @@ os.environ["ACCOUNTS_DIR"] = _startup_dir.name
 # 否则本套件会把记录写进 checkout。
 os.environ["WB_PROXY_USAGE_DIR"] = _startup_dir.name
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_accounts as accounts
 import wb_proxy as proxy
@@ -266,7 +267,7 @@ class ModelCooldownTests(unittest.TestCase):
         # 合成账号没有自己的文件——不隔离账号目录，它会往 checkout 的 accounts/
         # 落一份 synthetic-cn.json，并污染并行跑的 checkpoint 套件（那些套件的
         # 子进程按硬编码路径读到它，realm 指纹就和父进程对不上了）。
-        directory = tempfile.mkdtemp(prefix="cap-save-")
+        directory = temp_dir("cap-save-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:
@@ -329,7 +330,7 @@ class ModelCooldownTests(unittest.TestCase):
         """6004 的起始时刻就是上游撞线时刻，与 cappedAt 一致（同一瞬间）。"""
         account = accounts.Account({"uid": "synthetic-intl", "realm": "intl",
                                     "accessToken": "token"})
-        directory = tempfile.mkdtemp(prefix="cap-start-")
+        directory = temp_dir("cap-start-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:
@@ -405,7 +406,7 @@ class ModelCooldownTests(unittest.TestCase):
 
     def test_an_account_scope_429_with_a_header_clock_parks_the_model(self):
         """正文像账号级、但响应头给了恢复时刻：按恢复时刻停这个模型，不走阶梯。"""
-        directory = tempfile.mkdtemp(prefix="cap-header-")
+        directory = temp_dir("cap-header-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:
@@ -426,7 +427,7 @@ class ModelCooldownTests(unittest.TestCase):
 
     def _drive_unparsed(self, detail, tag):
         """把一条真实 429 正文送进 open_upstream，保留真实解析器。"""
-        directory = tempfile.mkdtemp(prefix="real-429-%s-" % tag)
+        directory = temp_dir("real-429-%s-" % tag)
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:
@@ -439,7 +440,7 @@ class ModelCooldownTests(unittest.TestCase):
     def test_repeated_real_429s_do_not_amplify_into_an_account_park(self):
         """连着三次 S1 只能是同一个模型上的三个短窗口，不能放大成整个凭证的
         600s、1200s、2400s 阶梯。"""
-        directory = tempfile.mkdtemp(prefix="real-429-repeat-")
+        directory = temp_dir("real-429-repeat-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         windows = []
@@ -467,7 +468,7 @@ class ModelCooldownTests(unittest.TestCase):
     def test_unscoped_hits_do_not_lift_the_credential_ladder(self):
         """端到端：先四次无作用域的 S1，再一条账号级正文。两条阶梯不共用计数，
         否则账号级阶梯会从 600 * 2**4 即 7200s 上限起步，正确起点是 600s。"""
-        directory = tempfile.mkdtemp(prefix="mixed-seq-")
+        directory = temp_dir("mixed-seq-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:
@@ -494,7 +495,7 @@ class ModelCooldownTests(unittest.TestCase):
 
     def test_the_auto_switch_setting_is_opt_in(self):
         """新装默认关闭，只有真正的 JSON 布尔值才会打开。"""
-        directory = tempfile.mkdtemp(prefix="auto-switch-setting-")
+        directory = temp_dir("auto-switch-setting-")
         self.assertFalse(settings.auto_switch_product(directory))
         self.assertTrue(settings.set_auto_switch_product(directory, True))
         self.assertTrue(settings.auto_switch_product(directory))
@@ -506,7 +507,7 @@ class ModelCooldownTests(unittest.TestCase):
                          "a hand-edited string must not read as enabled")
 
     def test_a_429_keeps_the_identity_while_the_setting_is_off(self):
-        directory = tempfile.mkdtemp(prefix="auto-switch-off-")
+        directory = temp_dir("auto-switch-off-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         proxy._SWITCH_LOG.clear()
@@ -520,7 +521,7 @@ class ModelCooldownTests(unittest.TestCase):
             proxy._SWITCH_LOG.clear()
 
     def test_a_429_rotates_the_identity_once_the_setting_is_on(self):
-        directory = tempfile.mkdtemp(prefix="auto-switch-on-")
+        directory = temp_dir("auto-switch-on-")
         settings.set_auto_switch_product(directory, True)
         old_dir = proxy.ACCOUNTS_DIR
         old_budget = proxy.MAX_PRODUCT_SWITCHES
@@ -545,7 +546,7 @@ class ModelCooldownTests(unittest.TestCase):
         set_product/clear_error 的清理路径。这里断言整条链结束时 cap 与冷却都还在，
         真机 2026-10-10 的四个撞线账号在切换后都被清成了可用。
         """
-        directory = tempfile.mkdtemp(prefix="cap-switch-")
+        directory = temp_dir("cap-switch-")
         settings.set_auto_switch_product(directory, True)
         old_dir = proxy.ACCOUNTS_DIR
         old_budget = proxy.MAX_PRODUCT_SWITCHES
@@ -650,7 +651,7 @@ class ModelCooldownTests(unittest.TestCase):
 
     def test_a_6004_on_a_free_model_survives_a_restart_and_then_expires(self):
         """整条链：6004 → cap 写盘 → 重启（新建池 + load）仍在禁用 → 到点解除。"""
-        directory = tempfile.mkdtemp(prefix="cap-restart-")
+        directory = temp_dir("cap-restart-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:
@@ -711,7 +712,7 @@ class ModelCooldownTests(unittest.TestCase):
         """付费模型（以及另一区域不算免费的模型）收到 6004 同样记 cap 并写盘。"""
         for realm, model in (("cn", "glm-5.3"), ("cn", "deepseek-v4.1-flash"),
                              ("intl", "glm-5.3")):
-            directory = tempfile.mkdtemp(prefix="cap-scope-%s-" % realm)
+            directory = temp_dir("cap-scope-%s-" % realm)
             old_dir = proxy.ACCOUNTS_DIR
             proxy.ACCOUNTS_DIR = directory
             try:
@@ -751,7 +752,7 @@ class ModelCooldownTests(unittest.TestCase):
         self.assertFalse(proxy.rate_limit_is_cap(""))
         self.assertFalse(proxy.rate_limit_is_cap('{"code":null}'))
 
-        directory = tempfile.mkdtemp(prefix="cap-code-")
+        directory = temp_dir("cap-code-")
         old_dir = proxy.ACCOUNTS_DIR
         proxy.ACCOUNTS_DIR = directory
         try:

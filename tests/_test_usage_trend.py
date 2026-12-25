@@ -7,11 +7,11 @@ import io
 import json
 import os
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-trend-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-trend-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -38,8 +38,10 @@ now = time.time()
 _lt = time.localtime(now)
 TODAY0 = int(time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday, 0, 0, 0, 0, 0, -1)))
 # 用例把「今天」的行放在 01:00：真实运行到零点后一小时内，这些时间点还在
-# 未来，会被窗口过滤掉。把进程时钟固定在当天 03:00，断言与运行时刻无关。
-time.time = lambda: TODAY0 + 3 * 3600
+# 未来，会被窗口过滤掉。把进程时钟固定在当天 03:00，断言与运行时刻无关；
+# 时钟本身可调，缓存用例靠它模拟轮询之间时间前进。
+CLOCK = {"now": TODAY0 + 3 * 3600}
+time.time = lambda: CLOCK["now"]
 YESTERDAY0 = int(U._local_midnight(days_back=1))
 DAY3 = int(U._local_midnight(days_back=3))
 
@@ -187,6 +189,7 @@ check("days 优先于 range", T.usage_trend(days=3, range="today", ttl=0)["granu
 print()
 print("[6] 缓存按窗口与粒度分开")
 
+T._trend_cache.clear()
 cached_week = T.usage_trend(range="week", realm="all", ttl=60)
 cached_today = T.usage_trend(range="today", realm="all", ttl=60)
 check("同一次调用里两个粒度不串味",
@@ -195,6 +198,39 @@ check("同一次调用里两个粒度不串味",
 check("缓存过的按天合计不变",
       sum(b["total_tokens"] for b in T.usage_trend(range="week", realm="all", ttl=60)["buckets"])
       == sum(b["total_tokens"] for b in cached_week["buckets"]))
+# 缓存键不能带 time.time()：轮询之间时钟必然前进，键若跟着变就永不命中。
+old_until = cached_week["window"]["until"]
+CLOCK["now"] += 0.5
+again = T.usage_trend(range="week", realm="all", ttl=60)
+check("时钟前进后仍命中同一条缓存",
+      again["buckets"] is cached_week["buckets"])
+check("命中时窗口上界刷新到当下", again["window"]["until"] == CLOCK["now"],
+      again["window"]["until"])
+check("命中时不改动缓存对象里的窗口", cached_week["window"]["until"] == old_until,
+      cached_week["window"]["until"])
+T._trend_cache.clear()
+for i in range(40):
+    T.usage_trend(range="custom", since=YESTERDAY0 + i,
+                  until=TODAY0 + i, ttl=60)
+check("缓存条数有上限", len(T._trend_cache) <= U._STATS_CACHE_MAX,
+      len(T._trend_cache))
+
+print()
+print("[6b] 非法时间边界返回 400")
+
+for bad in ("6e18", "-1", "not-a-time"):
+    try:
+        T.usage_trend(range="custom", since=bad, ttl=0)
+        ok = False
+    except ValueError:
+        ok = True
+    check("since=%s 抛 ValueError" % bad, ok)
+try:
+    T.usage_trend(range="custom", until="6e18", ttl=0)
+    until_ok = False
+except ValueError:
+    until_ok = True
+check("until=6e18 抛 ValueError", until_ok)
 
 print()
 print("[7] HTTP 查询串到趋势的接线")
@@ -209,6 +245,9 @@ class FakeRequest(object):
     def _json(self, status, payload):
         return status, payload
 
+    def _error(self, status, message, err_type="server_error"):
+        return status, {"error": {"message": message, "type": err_type}}
+
 
 status, payload = FakeRequest()._get_usage_trend({"days": ["3"], "realm": ["all"]})
 check("days 查询串被接上", status == 200 and len(payload["buckets"]) == 3,
@@ -221,6 +260,10 @@ status, payload = FakeRequest()._get_usage_trend({"range": ["custom"], "since": 
 check("custom 的 since/until 查询串被接上", len(payload["buckets"]) == 4,
       len(payload["buckets"]))
 check("没有参数时也能返回", len(FakeRequest()._get_usage_trend({})[1]["buckets"]) == 14)
+status, payload = FakeRequest()._get_usage_trend(
+    {"range": ["custom"], "since": ["6e18"]})
+check("越界的 since 经 HTTP 返回 400", status == 400,
+      (status, payload))
 
 print()
 print("PASS=%d FAIL=%d" % (PASS, FAIL))

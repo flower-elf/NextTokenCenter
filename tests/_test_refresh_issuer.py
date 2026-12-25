@@ -66,7 +66,7 @@ class RefreshIssuerTests(unittest.TestCase):
                     endpoint, domain = wb_identity.endpoint_for(realm, login_product)
                     self.assertEqual(url, endpoint + wb_accounts.REFRESH_PATH)
                     self.assertEqual(headers["User-Agent"],
-                                     wb_identity.identity_user_agent(realm, login_product))
+                                     wb_identity.refresh_user_agent(realm, login_product))
                     self.assertEqual(headers["X-Auth-Refresh-Source"], "plugin")
                     self.assertEqual(headers["X-Domain"], domain)
                     self.assertEqual(headers["X-Refresh-Token"], "refresh-token")
@@ -89,6 +89,18 @@ class RefreshIssuerTests(unittest.TestCase):
                         self.assertEqual(headers["X-Product-Version"],
                                          wb_identity.DEFAULT_VSCODE_PLUGIN_VERSION)
                         self.assertEqual(headers["X-Env-ID"], "production")
+                        self.assertIn("X-Request-Trace-Id", headers)
+                        self.assertNotIn("Agent/CBC", headers["User-Agent"])
+                    elif login_product == "cli":
+                        self.assertEqual(headers["X-Client-Version"],
+                                         wb_identity.DEFAULT_IDE_VERSION)
+                        self.assertEqual(headers["X-Client-Platform"],
+                                         "windows")
+                        self.assertEqual(headers["X-Client-Product"], "CodeBuddy")
+                        self.assertEqual(headers["X-Requested-With"],
+                                         "XMLHttpRequest")
+                        self.assertNotIn("X-Product-Version", headers)
+                        self.assertNotIn("X-Env-ID", headers)
                     else:
                         self.assertNotIn("X-Product-Version", headers)
                         self.assertNotIn("X-Env-ID", headers)

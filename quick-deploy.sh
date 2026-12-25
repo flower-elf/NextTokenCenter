@@ -3,7 +3,7 @@
 # WorkBuddy2API-Center 一键部署与更新脚本
 # 支持系统: Linux, macOS, NAS (fnOS / 群晖 / 威联通 / Unraid 等)
 # 用法:
-#   首次部署: curl -fsSL https://raw.githubusercontent.com/flower-elf/workbuddy2api-center/main/quick-deploy.sh | bash
+#   首次部署: curl -fsSL https://raw.githubusercontent.com/flower-elf/NextTokenCenter/main/quick-deploy.sh | bash
 #   更新:     再次运行同一条命令即可（账号配置与用量记录不会丢失）
 # ==============================================================================
 
@@ -36,7 +36,7 @@ else
 fi
 
 # 2. 确定工作目录
-APP_DIR="workbuddy2api-center"
+APP_DIR="NextTokenCenter"
 if [ -f "docker-compose.yml" ] && grep -q "wb-proxy-center" docker-compose.yml 2>/dev/null; then
     TARGET_DIR="$(pwd)"
     echo -e "${BLUE}[信息] 在当前目录检测到项目配置: ${TARGET_DIR}${NC}"
@@ -60,7 +60,7 @@ else
     cat > docker-compose.yml << 'EOF'
 services:
   wb-proxy-center:
-    image: ghcr.io/flower-elf/workbuddy2api-center:latest
+    image: ghcr.io/flower-elf/nexttokencenter:latest
     container_name: wb-proxy-center
     restart: unless-stopped
     ports:

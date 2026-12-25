@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-messages-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-messages-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 
@@ -342,6 +343,161 @@ class StreamPipelinesTest(unittest.TestCase):
         self.assertEqual(json.loads(tool_json), {"city": "SF"})
         final = [p for p in starts if p["type"] == "message_delta"][0]
         self.assertEqual(final["delta"]["stop_reason"], "tool_use")
+
+
+TOOL_CALL_CHUNK = {"choices": [{"delta": {"tool_calls": [
+    {"index": 0, "id": "call_w1",
+     "function": {"name": "web_search", "arguments": '{"query": "cats"}'}}]}}]}
+TOOL_DONE_CHUNK = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+
+
+def web_chat_req():
+    return {
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "_web_tools": True,
+        "tools": [{"type": "function",
+                   "function": {"name": "web_search", "parameters": {}}}],
+    }
+
+
+class ResponsesWebToolLoopTests(unittest.TestCase):
+    """Responses 格式的 messages 也要给网页工具循环封顶。"""
+
+    def test_a_model_that_keeps_calling_the_web_tool_is_cut_off(self):
+        handler = MessagesHandler(base_request(stream=True))
+        calls = {"n": 0}
+
+        def stubborn(body, session_key=None, target_realm=None, **kwargs):
+            calls["n"] += 1
+            return (FakeUpstream(sse([TOOL_CALL_CHUNK, TOOL_DONE_CHUNK])),
+                    FakeAccount(), None)
+
+        import wb_messages_responses as MR
+        with mock.patch.object(proxy, "open_upstream", stubborn), \
+                mock.patch.object(proxy.wb_webtools, "execute",
+                                  lambda name, args: "search result"), \
+                mock.patch.multiple(U, record_usage=lambda *a, **k: None,
+                                    record_error=lambda *a, **k: None):
+            MR._messages_stream(handler, FakeUpstream(sse([TOOL_CALL_CHUNK,
+                                                           TOOL_DONE_CHUNK])),
+                                "deepseek-v4.1-flash", set(), {}, web_chat_req(),
+                                None, "fp", FakeAccount(), 0.0, "sess", None, "intl",
+                                lease=proxy.SlotLease())
+        events = frames_of(handler)
+        self.assertTrue(events)
+        self.assertEqual(calls["n"], proxy.wb_webtools.MAX_WEB_ROUNDS + 1)
+        self.assertEqual(events[-1][0], "error")
+        self.assertIn("web tool rounds exceeded the limit",
+                      events[-1][1]["error"]["message"])
+        self.assertNotIn("message_stop", [event for event, _payload in events])
+
+    def test_the_nonstream_loop_shares_one_conversation_and_is_capped(self):
+        handler = MessagesHandler(base_request())
+        rounds = {"n": 0, "bodies": []}
+
+        def fake_aggregate(upstream, model, sink, *a, **k):
+            rounds["n"] += 1
+            if rounds["n"] <= 2:
+                return {"choices": [{"index": 0, "finish_reason": "tool_calls",
+                                     "message": {"role": "assistant", "content": "",
+                                                 "tool_calls": [
+                                                     {"id": "call_%d" % rounds["n"],
+                                                      "type": "function",
+                                                      "function": {
+                                                          "name": "web_search",
+                                                          "arguments":
+                                                              '{"query": "cats"}'}}]}}]}
+            return {"choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": "done"}}]}
+
+        def capture_open(body, session_key=None, target_realm=None, **kwargs):
+            rounds["bodies"].append([dict(m) for m in body.get("messages") or []])
+            return FakeUpstream(sse([])), FakeAccount(), None
+
+        import wb_messages_responses as MR
+        with mock.patch.multiple(proxy, open_upstream=capture_open,
+                                 aggregate_stream=fake_aggregate), \
+                mock.patch.object(proxy.wb_webtools, "execute",
+                                  lambda name, args: "search result"), \
+                mock.patch.multiple(U, record_usage=lambda *a, **k: None,
+                                    record_error=lambda *a, **k: None):
+            MR._messages_nonstream(handler, FakeUpstream(sse([])),
+                                   "deepseek-v4.1-flash", set(), {}, web_chat_req(),
+                                   None, "fp", FakeAccount(), 0.0, "sess", None, "intl",
+                                   lease=proxy.SlotLease())
+        self.assertEqual(handler.status[0], ("status", 200))
+        self.assertEqual(rounds["n"], 3)
+        self.assertEqual(len(rounds["bodies"]), 2)
+        first_tools = [m for m in rounds["bodies"][0] if m.get("role") == "tool"]
+        second_tools = [m for m in rounds["bodies"][1] if m.get("role") == "tool"]
+        self.assertEqual(len(first_tools), 1, rounds["bodies"][0])
+        # 第二轮续写必须同时带着第一轮与第二轮的工具结果；每轮重建 holder 时只剩后一轮。
+        self.assertEqual(len(second_tools), 2, rounds["bodies"][1])
+        self.assertEqual(second_tools[0]["content"], "search result")
+
+        # 同一份桩换成永远返回调用：非流式也必须以 502 收尾。
+        rounds2 = {"n": 0, "bodies": []}
+
+        def always_call(upstream, model, sink, *a, **k):
+            rounds2["n"] += 1
+            return {"choices": [{"index": 0, "finish_reason": "tool_calls",
+                                 "message": {"role": "assistant", "content": "",
+                                             "tool_calls": [
+                                                 {"id": "call_x", "type": "function",
+                                                  "function": {
+                                                      "name": "web_search",
+                                                      "arguments": '{"query": "cats"}'}}]}}]}
+
+        def capture_open2(body, session_key=None, target_realm=None, **kwargs):
+            rounds2["bodies"].append(body)
+            return FakeUpstream(sse([])), FakeAccount(), None
+
+        handler2 = MessagesHandler(base_request())
+        with mock.patch.multiple(proxy, open_upstream=capture_open2,
+                                 aggregate_stream=always_call), \
+                mock.patch.object(proxy.wb_webtools, "execute",
+                                  lambda name, args: "search result"), \
+                mock.patch.multiple(U, record_usage=lambda *a, **k: None,
+                                    record_error=lambda *a, **k: None):
+            MR._messages_nonstream(handler2, FakeUpstream(sse([])),
+                                   "deepseek-v4.1-flash", set(), {}, web_chat_req(),
+                                   None, "fp", FakeAccount(), 0.0, "sess", None, "intl",
+                                   lease=proxy.SlotLease())
+        self.assertEqual(handler2.status[0], ("status", 502))
+        # 初次请求 + MAX_WEB_ROUNDS 轮带工具 + 一轮收回工具后的收尾，下一轮命中内部调用即终止。
+        self.assertEqual(rounds2["n"], proxy.wb_webtools.MAX_WEB_ROUNDS + 2)
+        self.assertEqual(len(rounds2["bodies"]), proxy.wb_webtools.MAX_WEB_ROUNDS + 1)
+        self.assertEqual(handler2.reply["error"]["message"],
+                         "web tool rounds exceeded the limit")
+
+        # 与模型行为无关的硬上限：压到 0 时一次续写都不发。
+        rounds3 = {"n": 0}
+        follow_ups = []
+
+        def always_call3(upstream, model, sink, *a, **k):
+            rounds3["n"] += 1
+            return always_call(upstream, model, sink, *a, **k)
+
+        def capture_open3(body, session_key=None, target_realm=None, **kwargs):
+            follow_ups.append(body)
+            return FakeUpstream(sse([])), FakeAccount(), None
+
+        handler3 = MessagesHandler(base_request())
+        with mock.patch.multiple(proxy, open_upstream=capture_open3,
+                                 aggregate_stream=always_call3), \
+                mock.patch.object(proxy.wb_webtools, "round_limit_hard", lambda: 0), \
+                mock.patch.object(proxy.wb_webtools, "execute",
+                                  lambda name, args: "search result"), \
+                mock.patch.multiple(U, record_usage=lambda *a, **k: None,
+                                    record_error=lambda *a, **k: None):
+            MR._messages_nonstream(handler3, FakeUpstream(sse([])),
+                                   "deepseek-v4.1-flash", set(), {}, web_chat_req(),
+                                   None, "fp", FakeAccount(), 0.0, "sess", None, "intl",
+                                   lease=proxy.SlotLease())
+        self.assertEqual(handler3.status[0], ("status", 502))
+        self.assertEqual(rounds3["n"], 1)
+        self.assertEqual(follow_ups, [])
 
 
 class EndpointTest(unittest.TestCase):

@@ -18,6 +18,7 @@ import hmac
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -49,12 +50,12 @@ class FakeClient(object):
             raise self.error
         return dict(self.outcome)
 
-    def download_video(self, account, url, dest_dir, index=0):
-        self.downloads.append((account.uid, url, index))
+    def download_video(self, account, url, dest_dir, index=0, task_id=""):
+        self.downloads.append((account.uid, url, index, task_id))
         if self.download_error is not None:
             raise self.download_error
         os.makedirs(dest_dir, exist_ok=True)
-        path = os.path.join(dest_dir, "video-test-%d.mp4" % index)
+        path = os.path.join(dest_dir, "video-%s-%d.mp4" % (task_id or "test", index))
         with open(path, "wb") as handle:
             handle.write(self.payload)
         return path
@@ -104,6 +105,12 @@ class CreateTests(unittest.TestCase):
         store.create("m", PARAMS, "u-1", BODY, "up-1")
         store.create("m", PARAMS, "u-1", BODY, "up-2")
         self.assertEqual(store.pending_count(), 2)
+        # waiting 也是未完成任务：队列上限必须看得到它，否则排队中的任务无限堆积。
+        pending = store.create_pending("m", PARAMS, BODY)
+        self.assertEqual(store.pending_count(), 3)
+        store._update(pending["id"], status="submitting")
+        self.assertEqual(store.pending_count(), 3)
+        self.assertEqual(store.active_count(), 3)
         store.stop()
 
     def test_stats_shape(self):
@@ -119,6 +126,28 @@ class CreateTests(unittest.TestCase):
         self.assertEqual(stats["concurrency"], T.DEFAULT_CONCURRENCY)
         self.assertEqual(stats["active"], 1)
         self.assertEqual(stats["waiting"], 0)
+        store.stop()
+
+
+class OwnershipTests(unittest.TestCase):
+    def test_list_and_get_filter_by_key(self):
+        store = make_store()
+        mine = store.create("m", PARAMS, "u-1", BODY, "up-a", key="k-a")
+        other = store.create("m", PARAMS, "u-1", BODY, "up-b", key="k-b")
+        self.assertEqual([task["id"] for task in store.list(key="k-a")], [mine["id"]])
+        self.assertEqual(store.get(other["id"], key="k-a"), None)
+        self.assertEqual(store.get(other["id"], key="k-b")["id"], other["id"])
+        # key=None 是面板视角，能看到全部。
+        self.assertEqual(len(store.list()), 2)
+        store.stop()
+
+    def test_limit_is_applied_after_filtering(self):
+        store = make_store()
+        first = store.create("m", PARAMS, "u-1", BODY, "up-a", key="k-a")
+        for index in range(3):
+            store.create("m", PARAMS, "u-1", BODY, "up-b%d" % index, key="k-b")
+        rows = store.list(2, key="k-a")
+        self.assertEqual([task["id"] for task in rows], [first["id"]])
         store.stop()
 
 
@@ -169,6 +198,57 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(store.waiting_count(), 3)
         store.stop()
 
+    def test_submitting_counts_toward_concurrency(self):
+        submitted = []
+
+        def submitter(task):
+            submitted.append(task["id"])
+            return {"upstream_id": "up-x", "account": "u-1"}
+
+        store = make_store(workers=1, concurrency=1, submitter=submitter)
+        active = store.create("m", PARAMS, "u-1", BODY, "up-0")
+        store._update(active["id"], status="submitting")
+        store.create_pending("minimax-video-h3", PARAMS, BODY)
+        store._pump()
+        # 正在提交的那条已经占住唯一的并发位。
+        self.assertEqual(submitted, [])
+        self.assertEqual(store.active_count(), 1)
+        self.assertEqual(store.waiting_count(), 1)
+        store.stop()
+
+    def test_reserve_submission_is_atomic(self):
+        """请求线程的「检查并发 + 占位」必须原子，否则并发 1 会同时提交两条。"""
+        store = make_store(workers=1, concurrency=1)
+        results = []
+        barrier = threading.Barrier(2)
+
+        def reserve():
+            barrier.wait()
+            results.append(store.reserve_submission())
+
+        threads = [threading.Thread(target=reserve) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(store.active_count(), 1)     # 占位计入并发
+        store.release_submission()
+        self.assertEqual(store.active_count(), 0)
+        store.stop()
+
+    def test_queue_limit_is_checked_inside_the_lock(self):
+        store = make_store(max_pending=2)
+        store.create_pending("minimax-video-h3", PARAMS, BODY)
+        store.create_pending("minimax-video-h3", PARAMS, BODY)
+        with self.assertRaises(M.MediaError) as ctx:
+            store.create_pending("minimax-video-h3", PARAMS, BODY)
+        self.assertEqual(ctx.exception.code, "QUEUE_FULL")
+        with self.assertRaises(M.MediaError) as ctx:
+            store.reserve_submission()
+        self.assertEqual(ctx.exception.code, "QUEUE_FULL")
+        store.stop()
+
     def test_rejected_submission_costs_nothing_and_is_retryable(self):
         def submitter(task):
             raise M.MediaError("REJECTED", "上游拒绝：seconds 越界")
@@ -208,7 +288,7 @@ class QueueTests(unittest.TestCase):
         reloaded.stop()
 
 
-class CancelTests(QueueTests):
+class CancelTests(unittest.TestCase):
     """取消的三种语义，区别就是钱。"""
 
     def test_cancel_waiting_task_costs_nothing_and_leaves_queue(self):
@@ -217,21 +297,14 @@ class CancelTests(QueueTests):
         self.assertEqual(queued["status"], "waiting")
         self.assertTrue(store.cancel(queued["id"]))
         task = store.get(queued["id"])
-        self.assertEqual(task["status"], "failed")
+        # 取消用独立状态，不能混进 failed：对外 error.code 给出 cancelled，
+        # 客户端据此知道"没扣费、可重试"。
+        self.assertEqual(task["status"], "cancelled")
         self.assertIn("未扣费", task["error"])
         # 摘掉后不该再被调度
         self.assertEqual(store.waiting_count(), 0)
         # 任务体也不能留着（否则 pump 之后还能拿到 prompt）
         self.assertNotIn(queued["id"], store._waiting_bodies)
-        store.stop()
-
-    def test_cancel_running_is_refused(self):
-        store = make_store()
-        task = store.create("kling-video-v3", PARAMS, "u-1", BODY, "up-1")
-        with store._lock:
-            store._tasks[task["id"]]["status"] = "running"
-        self.assertFalse(store.cancel(task["id"]))
-        self.assertEqual(store.get(task["id"])["status"], "running")
         store.stop()
 
     def test_wait_does_not_return_while_still_queued(self):
@@ -248,6 +321,28 @@ class CancelTests(QueueTests):
         self.assertTrue(seen)
         store.stop()
 
+    def test_cancel_queued(self):
+        store = make_store()
+        task = store.create("m", PARAMS, "u-1", BODY, "up-1")
+        self.assertTrue(store.cancel(task["id"]))
+        done = store.get(task["id"])
+        self.assertEqual(done["status"], "cancelled")
+        self.assertIn("cancelled", done["error"])
+        store.stop()
+
+    def test_cancel_running_is_refused(self):
+        store = make_store()
+        task = store.create("m", PARAMS, "u-1", BODY, "up-1")
+        store._update(task["id"], status="running")
+        self.assertFalse(store.cancel(task["id"]))
+        self.assertEqual(store.get(task["id"])["status"], "running")
+        store.stop()
+
+    def test_cancel_unknown(self):
+        store = make_store()
+        self.assertFalse(store.cancel("nope"))
+        store.stop()
+
 
 class WorkerTests(unittest.TestCase):
     def test_completes_and_downloads(self):
@@ -262,6 +357,8 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(done["videos"][0]))
         # 轮询用的是提交它的那个账号，且用的是上游 task id
         self.assertEqual(client.polls, [("u-1", "up-1")])
+        # 下载文件名必须带任务 id，否则同一秒完成的两个任务会互相覆盖
+        self.assertEqual(client.downloads, [("u-1", "https://cos/a.mp4", 0, task["id"])])
         store.stop()
 
     def test_poll_failure_marks_failed_with_reason(self):
@@ -333,31 +430,6 @@ class WorkerTests(unittest.TestCase):
         store._update(task["id"], status="running")
         store._run_task(task["id"])
         self.assertEqual(client.polls, [])
-        store.stop()
-
-
-class CancelTests(unittest.TestCase):
-    def test_cancel_queued(self):
-        store = make_store()
-        task = store.create("m", PARAMS, "u-1", BODY, "up-1")
-        self.assertTrue(store.cancel(task["id"]))
-        done = store.get(task["id"])
-        # 取消用独立状态，不再混进 failed：对外 error.code 给出 cancelled，
-        # 客户端据此知道"没扣费、可重试"；failed 意味着"上游可能已扣费"。
-        self.assertEqual(done["status"], "cancelled")
-        self.assertIn("cancelled", done["error"])
-        store.stop()
-
-    def test_cancel_running_is_refused(self):
-        store = make_store()
-        task = store.create("m", PARAMS, "u-1", BODY, "up-1")
-        store._update(task["id"], status="running")
-        self.assertFalse(store.cancel(task["id"]))
-        store.stop()
-
-    def test_cancel_unknown(self):
-        store = make_store()
-        self.assertFalse(store.cancel("nope"))
         store.stop()
 
 
@@ -491,12 +563,17 @@ class PruneTests(unittest.TestCase):
     def test_task_table_evicts_oldest_finished(self):
         store = make_store(max_tasks=2)
         ids = []
+        paths = {}
         for index in range(4):
             task = store.create("m", PARAMS, "u-1", BODY, "up-%d" % index)
             store._run_task(task["id"])
             ids.append(task["id"])
+            paths[task["id"]] = store.get(task["id"])["videos"][0]
         self.assertLessEqual(len(store.list()), 2)
         self.assertIsNone(store.get(ids[0]))
+        # 淘汰任务后它的 mp4 也要删掉，否则任务表清空了磁盘还在涨。
+        self.assertFalse(os.path.exists(paths[ids[0]]))
+        self.assertFalse(os.path.exists(paths[ids[1]]))
         store.stop()
 
 

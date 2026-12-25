@@ -31,9 +31,9 @@ SANDBOX_BUDGET = 6
 #: 的孤儿进程。
 ORPHAN_SECONDS = 120
 
-#: run_all.py 中施加单套件挂钟的那一行。负向用例把它从自己的副本里删掉，
+#: run_all.py 中施加单套件挂钟的那一行。负向用例把它替换成无超时的等待，
 #: 被测 runner 于是不遵守 --timeout，只能由测试框架自身的上界结束运行。
-TIMEOUT_ANCHOR = "code = proc.wait(timeout=timeout)"
+TIMEOUT_ANCHOR = "code = wait_for_exit(proc, timeout)"
 
 _WINDOWS = os.name == "nt"
 

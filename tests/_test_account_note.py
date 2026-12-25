@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -54,6 +55,7 @@ class NoteFieldTests(unittest.TestCase):
 class SetNoteTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.mkdtemp(prefix="note-set-")
+        self.addCleanup(shutil.rmtree, self.directory, True)
         self.pool = wb_accounts.AccountPool(self.directory, log=lambda _m: None)
         self.pool.accounts = [make_account("s-a"), make_account("s-b", note="旧备注")]
 

@@ -115,6 +115,16 @@ class MediaHeaderTests(unittest.TestCase):
         self.assertEqual(headers["User-Agent"],
                          self.account.headers(purpose="media")["User-Agent"])
 
+    def test_empty_feature_module_is_omitted_from_media_requests(self):
+        desktop = make_account(realm="intl").headers(purpose="media")
+        vscode = make_account(realm="intl", product=wb_identity.PRODUCT_VSCODE).headers(
+            purpose="media")
+        self.assertNotIn("X-Feature-Module", desktop)
+        self.assertNotIn("X-Feature-Module", vscode)
+        cli = make_account(realm="intl", product=wb_identity.PRODUCT_CLI).headers(
+            purpose="media")
+        self.assertEqual(cli["X-Feature-Module"], "cli_local")
+
 
 class BillingBranchUntouchedTests(unittest.TestCase):
     """媒体分支是插在 `purpose != "chat"` 里的一个 if，billing 必须逐字不动。"""

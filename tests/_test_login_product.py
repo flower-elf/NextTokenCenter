@@ -1,7 +1,7 @@
 """添加账号时选择的官方客户端决定登录参数，也成为新账号的出站身份。
 
 auth/state 的 platform 参数取客户端产品配置中的 authentication.attributes.platform：
-国内版桌面端 5.9.3 为 workbuddy，国际版桌面端 5.8.4 为 workbuddy-ai，VS Code
+国内版桌面端 5.13.2 为 workbuddy，国际版桌面端 5.8.4 为 workbuddy-ai，VS Code
 插件为 VSCode，CodeBuddy CLI 为 CLI。登录完成后，账号的 product 与登录时选择的
 客户端一致，重启后读回同一个值。
 
@@ -166,23 +166,66 @@ class LoginProductTests(unittest.TestCase):
                         if "/auth/" in u]
                 self.assertEqual(len(auth), 2, auth)
                 for url, headers in auth:
-                    if "auth/state" in url:
+                    is_state = "auth/state" in url
+                    method = "POST" if is_state else "GET"
+                    if is_state:
                         self.assertIn("Content-Type", headers)
                     else:
                         self.assertNotIn("Content-Type", headers)
-                    if product in (wb_identity.PRODUCT_VSCODE,
-                                   wb_identity.PRODUCT_CLI):
-                        if "auth/state" in url:
+                    self.assertEqual(headers["User-Agent"],
+                                     wb_identity.login_user_agent(
+                                         realm, product, method))
+                    for name in ("X-No-Authorization", "X-No-User-Id",
+                                 "X-No-Enterprise-Id", "X-No-Department-Info"):
+                        self.assertEqual(headers[name], "true")
+                    if product == wb_identity.PRODUCT_DESKTOP:
+                        self.assertEqual(headers["X-No-Tenant-Id"], "true")
+                        if is_state:
+                            self.assertEqual(
+                                headers["X-Domain"],
+                                wb_identity.endpoint_for(realm, product)[1])
+                            self.assertEqual(headers["X-Custom-Channel-Id"],
+                                             "unknown")
+                        else:
+                            self.assertNotIn("X-Domain", headers)
+                            self.assertNotIn("X-Custom-Channel-Id", headers)
+                        self.assertNotIn("X-Requested-With", headers)
+                    elif product == wb_identity.PRODUCT_VSCODE:
+                        self.assertEqual(headers["X-IDE-Type"], "VSCode")
+                        self.assertEqual(headers["X-IDE-Name"], "VSCode")
+                        self.assertEqual(headers["X-IDE-Version"],
+                                         wb_identity.DEFAULT_VSCODE_VERSION)
+                        self.assertEqual(headers["X-Product-Version"],
+                                         wb_identity.DEFAULT_VSCODE_PLUGIN_VERSION)
+                        self.assertEqual(headers["X-Env-ID"], "production")
+                        self.assertEqual(headers["X-Product"], "SaaS")
+                        self.assertIn("X-Request-Trace-Id", headers)
+                        self.assertNotIn("X-No-Tenant-Id", headers)
+                        self.assertNotIn("X-Requested-With", headers)
+                        if is_state:
                             self.assertEqual(
                                 headers["X-Domain"],
                                 wb_identity.endpoint_for(realm, product)[1])
                         else:
                             self.assertNotIn("X-Domain", headers)
-                    self.assertEqual(headers["User-Agent"],
-                                     wb_identity.identity_user_agent(realm, product))
-                    for name in ("X-No-Authorization", "X-No-User-Id",
-                                 "X-No-Enterprise-Id", "X-No-Department-Info"):
-                        self.assertEqual(headers[name], "true")
+                        self.assertNotIn("X-Custom-Channel-Id", headers)
+                    else:
+                        self.assertEqual(headers["X-Requested-With"],
+                                         "XMLHttpRequest")
+                        self.assertEqual(headers["X-Client-Version"],
+                                         wb_identity.DEFAULT_IDE_VERSION)
+                        self.assertEqual(headers["X-Client-Platform"], "windows")
+                        self.assertEqual(headers["X-Client-Product"], "CodeBuddy")
+                        self.assertEqual(len(headers["X-Request-ID"]), 32)
+                        self.assertEqual(headers["X-Product"], "SaaS")
+                        self.assertNotIn("X-No-Tenant-Id", headers)
+                        if is_state:
+                            self.assertEqual(
+                                headers["X-Domain"],
+                                wb_identity.endpoint_for(realm, product)[1])
+                        else:
+                            self.assertNotIn("X-Domain", headers)
+                        self.assertNotIn("X-Custom-Channel-Id", headers)
                     self.assertIn("X-Trace-ID", headers)
                     self.assertIn("X-B3-TraceId", headers)
                     self.assertIn("X-B3-SpanId", headers)
@@ -191,11 +234,6 @@ class LoginProductTests(unittest.TestCase):
                     self.assertTrue(headers["b3"].endswith("-1-"), headers["b3"])
                     self.assertNotIn("Origin", headers)
                     self.assertNotIn("Referer", headers)
-                    self.assertNotIn("X-Requested-With", headers)
-                    if product == wb_identity.PRODUCT_DESKTOP:
-                        self.assertEqual(headers["X-Custom-Channel-Id"], "unknown")
-                    else:
-                        self.assertNotIn("X-Custom-Channel-Id", headers)
                 # 拉昵称是带凭据的请求：只去掉 X-No-Authorization，其余标记头保留。
                 self.assertTrue(PROFILE_HEADERS, "profile request was not captured")
                 profile = PROFILE_HEADERS[0]
@@ -204,6 +242,10 @@ class LoginProductTests(unittest.TestCase):
                 self.assertNotIn("x-no-authorization", profile)
                 for name in ("x-no-user-id", "x-no-enterprise-id", "x-no-department-info"):
                     self.assertEqual(profile[name], "true")
+                self.assertEqual(profile["x-domain"],
+                                 wb_identity.endpoint_for(realm, product)[1])
+                self.assertEqual(profile["user-agent"],
+                                 wb_identity.rest_user_agent(realm, product))
                 self.assertNotIn("content-type", profile)
 
 

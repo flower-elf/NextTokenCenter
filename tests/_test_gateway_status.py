@@ -6,11 +6,14 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-status-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-status-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 
@@ -118,6 +121,8 @@ class PanelStatusTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(info["authenticated"])
         self.assertNotIn("accounts", info)
+        # 匿名调用方拿不到「仍是默认口令」这个状态。
+        self.assertNotIn("panel_password_is_default", info)
 
     def test_with_a_session_it_carries_the_account_counts(self):
         with tempfile.TemporaryDirectory(prefix="wb-status-panel-") as directory:
@@ -129,6 +134,8 @@ class PanelStatusTests(unittest.TestCase):
                          {"total": 4, "ready": 2})
         self.assertIn("codearts", info["by_provider"])
         self.assertIn("api_key_set", info)
+        # 已登录时保留默认口令提示。
+        self.assertIs(info["panel_password_is_default"], True)
 
 
 class StartupUserAgentTests(unittest.TestCase):
@@ -193,6 +200,28 @@ class StartupApiKeyTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertTrue(generated)
             self.assertFalse(generated_again)
+
+
+class StartupSettingsErrorTests(unittest.TestCase):
+    def test_corrupt_settings_exits_cleanly_without_a_traceback(self):
+        message = ("settings file C:/tmp/accounts/settings.json is not valid JSON: "
+                   "Expecting property name")
+        args = SimpleNamespace(port=8806)
+        output = StringIO()
+        with mock.patch.multiple(B,
+                                 _parse_cli_args=lambda gateway: args,
+                                 _apply_cli_overrides=lambda gateway, a: None,
+                                 _probe_running_instance=lambda gateway, a: False,
+                                 _bootstrap_runtime=mock.Mock(
+                                     side_effect=wb_settings.SettingsError(message))):
+            with redirect_stdout(output):
+                with self.assertRaises(SystemExit) as raised:
+                    B.main(proxy)
+        self.assertEqual(raised.exception.code, 1)
+        text = output.getvalue()
+        self.assertIn("settings file is unreadable", text)
+        self.assertIn(message, text)
+        self.assertNotIn("Traceback", text)
 
 
 class ListenPortTests(unittest.TestCase):

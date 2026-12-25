@@ -264,7 +264,10 @@ def aggregate_stream(raw_iter, model, resp_id):
             continue
         failure = upstream_error_text(chunk)
         if failure:
-            raise UpstreamStreamError(failure)
+            error = UpstreamStreamError(failure)
+            # 中断前上游已经报过的用量照常记账，调用方从异常上取。
+            error.usage = usage
+            raise error
         if first_chunk_at is None:
             first_chunk_at = time.time()
         if chunk.get("id"):
@@ -330,7 +333,9 @@ def aggregate_stream(raw_iter, model, resp_id):
                 finish = choice["finish_reason"]
                 saw_end = True
     if not saw_end:
-        raise UpstreamStreamError("upstream stream ended before the terminal event")
+        error = UpstreamStreamError("upstream stream ended before the terminal event")
+        error.usage = usage
+        raise error
     message = {"role": "assistant", "content": "".join(content)}
     if reasoning:
         message["reasoning_content"] = "".join(reasoning)
@@ -1033,9 +1038,38 @@ def _responses_input_to_messages(payload):
     return messages
 
 
+def _responses_response_format(payload):
+    """把 Responses 的 text.format 映射成 Chat 的 response_format。
+
+    只支持 json_schema 与 json_object；format 缺省或 type=text 时不下发字段，
+    其他类型抛 ValueError，由入口转成 400。
+    """
+    text = payload.get("text")
+    if not isinstance(text, dict):
+        return None
+    fmt = text.get("format")
+    if not isinstance(fmt, dict):
+        return None
+    kind = fmt.get("type")
+    if kind in (None, "text"):
+        return None
+    if kind == "json_object":
+        return {"type": "json_object"}
+    if kind == "json_schema":
+        return {"type": "json_schema", "json_schema": {
+            "name": fmt.get("name") or "response",
+            "schema": fmt.get("schema") or {},
+            "strict": fmt.get("strict", True),
+        }}
+    raise ValueError("text.format type %r is not supported" % (kind,))
+
+
 def responses_to_chat(payload):
     messages = _responses_input_to_messages(payload)
     chat = {"model": payload.get("model"), "messages": messages}
+    response_format = _responses_response_format(payload)
+    if response_format is not None:
+        chat["response_format"] = response_format
     for key in ("temperature", "top_p", "seed"):
         if payload.get(key) is not None:
             chat[key] = payload[key]
@@ -1075,6 +1109,118 @@ def responses_to_chat(payload):
     if payload.get("parallel_tool_calls") is not None:
         chat["parallel_tool_calls"] = payload["parallel_tool_calls"]
     return chat
+
+
+# ---------------------------------------------------------------------------
+# 旧版 /v1/completions：一条 prompt 转成一条 user 消息，回程转成 text_completion
+# ---------------------------------------------------------------------------
+#: 旧版补全里能直接映射到 Chat 的公共采样字段。
+COMPLETION_CHAT_FIELDS = ("max_tokens", "temperature", "top_p", "stop", "stream",
+                          "n", "presence_penalty", "frequency_penalty", "seed",
+                          "user", "logit_bias")
+
+
+def _completion_prompt_text(payload):
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    # 单元素字符串数组等价于一个 prompt；多 prompt 与 token 数组都是批量语义，网关不实现。
+    if (isinstance(prompt, list) and len(prompt) == 1
+            and isinstance(prompt[0], str)):
+        return prompt[0]
+    raise ValueError("prompt must be a single string; batched or tokenized "
+                     "prompts are not supported")
+
+
+def completions_to_chat(payload):
+    """旧版补全请求转成 Chat Completions 请求；不支持的用法抛 ValueError。"""
+    if not isinstance(payload, dict):
+        raise ValueError("request body must be an object")
+    if payload.get("suffix") not in (None, ""):
+        raise ValueError("suffix is not supported")
+    if payload.get("echo") not in (None, False):
+        raise ValueError("echo is not supported")
+    if payload.get("logprobs") is not None:
+        raise ValueError("logprobs is not supported")
+    if payload.get("best_of") not in (None, 1):
+        raise ValueError("best_of is not supported")
+    # 回程只组装一条 choice，n > 1 会静默丢掉其余结果。
+    if payload.get("n") not in (None, 1):
+        raise ValueError("n > 1 is not supported")
+    chat = {
+        "model": payload.get("model"),
+        "messages": [{"role": "user", "content": _completion_prompt_text(payload)}],
+    }
+    for key in COMPLETION_CHAT_FIELDS:
+        if payload.get(key) is not None:
+            chat[key] = payload[key]
+    return chat
+
+
+def _completion_choice(choice):
+    message = choice.get("message") if isinstance(choice, dict) else None
+    text = (message or {}).get("content")
+    if isinstance(text, list):
+        text = "".join(_anthropic_block_text(part) for part in text
+                       if isinstance(part, dict))
+    return {
+        "text": "" if text is None else str(text),
+        "index": choice.get("index", 0) if isinstance(choice, dict) else 0,
+        "logprobs": None,
+        "finish_reason": choice.get("finish_reason") if isinstance(choice, dict) else None,
+    }
+
+
+def chat_to_completion(obj, model=None):
+    """把 Chat Completions 结果转成旧版 text_completion 形状。"""
+    choices = [_completion_choice(choice) for choice in (obj.get("choices") or [])
+               if isinstance(choice, dict)]
+    out = {
+        "id": obj.get("id") or "cmpl-wb",
+        "object": "text_completion",
+        "created": obj.get("created") or int(time.time()),
+        "model": model or obj.get("model") or "",
+        "choices": choices,
+    }
+    if isinstance(obj.get("usage"), dict):
+        out["usage"] = obj["usage"]
+    return out
+
+
+def completion_chunk_from_chat(raw, model):
+    """把一条 chat.completion.chunk 转成 text_completion 分片；没有正文和结束标记时返回空串。"""
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return ""
+    choices = []
+    for choice in obj.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or {}
+        text = delta.get("content")
+        finish = choice.get("finish_reason")
+        if not text and not finish:
+            continue
+        choices.append({
+            "text": text or "",
+            "index": choice.get("index", 0),
+            "logprobs": None,
+            "finish_reason": finish,
+        })
+    usage = obj.get("usage")
+    if not choices and not isinstance(usage, dict):
+        return ""
+    out = {
+        "id": obj.get("id") or "cmpl-wb",
+        "object": "text_completion",
+        "created": obj.get("created") or int(time.time()),
+        "model": model or obj.get("model") or "",
+        "choices": choices,
+    }
+    if isinstance(usage, dict):
+        out["usage"] = usage
+    return json.dumps(out, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1512,13 +1658,18 @@ def _anthropic_usage(usage):
     }
     if not isinstance(usage, dict):
         return out
-    out["input_tokens"] = _usage_int(usage.get("prompt_tokens"))
+    prompt = _usage_int(usage.get("prompt_tokens"))
     out["output_tokens"] = _usage_int(usage.get("completion_tokens"))
     cached = usage.get("prompt_cache_hit_tokens")
     if cached is None:
         cached = wb_usage._best_cached_tokens(usage)
-    out["cache_read_input_tokens"] = _usage_int(cached)
-    out["cache_creation_input_tokens"] = _usage_int(usage.get("prompt_cache_write_tokens"))
+    read = _usage_int(cached)
+    write = _usage_int(usage.get("prompt_cache_write_tokens"))
+    # 上游的 prompt_tokens 是总输入，缓存命中与缓存写入都是它的子集；Anthropic 的
+    # input_tokens 只算未命中的那部分，三项相加才等于上游总输入。
+    out["cache_read_input_tokens"] = read
+    out["cache_creation_input_tokens"] = write
+    out["input_tokens"] = max(0, prompt - read - write)
     service_tier = usage.get("service_tier")
     if service_tier:
         out["service_tier"] = service_tier
@@ -1673,6 +1824,47 @@ def stream_messages_events(raw_iter, model, holder=None, tool_alias=None):
             }))
         return frames
 
+    def feed_tool(idx, call_id, name, args):
+        """吃一片工具调用增量，按需打开 tool_use 块；tool_calls 与旧式 function_call 共用。"""
+        entry = state["tools"].get(idx)
+        if entry is None:
+            entry = {"idx": idx, "block": None, "id": "", "name": "", "opened": False}
+            state["tools"][idx] = entry
+            state["tool_order"].append(idx)
+        if call_id:
+            entry["id"] = _anthropic_text(call_id)
+        if name:
+            name = _anthropic_text(name)
+            entry["name"] = tool_alias.get(name, name)
+        if not entry["opened"] and (entry["id"] or entry["name"] or args):
+            if state["thinking_open"]:
+                state["thinking_open"] = False
+                yield anthropic_sse_frame("content_block_stop", {"index": state["thinking_idx"]})
+            if state["text_open"]:
+                state["text_open"] = False
+                yield anthropic_sse_frame("content_block_stop", {"index": state["text_idx"]})
+            entry["opened"] = True
+            entry["block"] = state["next"]
+            state["next"] += 1
+            if not entry["id"]:
+                entry["id"] = "toolu_" + str(idx)
+            yield anthropic_sse_frame("content_block_start", {
+                "index": entry["block"],
+                "content_block": {
+                    "type": "tool_use",
+                    "id": entry["id"],
+                    "name": entry["name"],
+                    "input": {},
+                },
+            })
+        if entry["opened"] and args:
+            yield anthropic_sse_frame("content_block_delta", {
+                "index": entry["block"],
+                "delta": {"type": "input_json_delta", "partial_json": _anthropic_text(args)},
+            })
+
+    legacy_call_id = ""
+
     for line in iter_sse_lines(raw_iter):
         if state["done"]:
             break
@@ -1735,44 +1927,18 @@ def stream_messages_events(raw_iter, model, holder=None, tool_alias=None):
                 idx = int(call.get("index") or 0)
             except (TypeError, ValueError):
                 idx = 0
-            entry = state["tools"].get(idx)
-            if entry is None:
-                entry = {"idx": idx, "block": None, "id": "", "name": "", "opened": False}
-                state["tools"][idx] = entry
-                state["tool_order"].append(idx)
-            if call.get("id"):
-                entry["id"] = _anthropic_text(call.get("id"))
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-            if fn.get("name"):
-                name = _anthropic_text(fn.get("name"))
-                entry["name"] = tool_alias.get(name, name)
-            args = fn.get("arguments") if fn.get("arguments") is not None else ""
-            if not entry["opened"] and (entry["id"] or entry["name"] or args):
-                if state["thinking_open"]:
-                    state["thinking_open"] = False
-                    yield anthropic_sse_frame("content_block_stop", {"index": state["thinking_idx"]})
-                if state["text_open"]:
-                    state["text_open"] = False
-                    yield anthropic_sse_frame("content_block_stop", {"index": state["text_idx"]})
-                entry["opened"] = True
-                entry["block"] = state["next"]
-                state["next"] += 1
-                if not entry["id"]:
-                    entry["id"] = "toolu_" + str(idx)
-                yield anthropic_sse_frame("content_block_start", {
-                    "index": entry["block"],
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": entry["id"],
-                        "name": entry["name"],
-                        "input": {},
-                    },
-                })
-            if entry["opened"] and args:
-                yield anthropic_sse_frame("content_block_delta", {
-                    "index": entry["block"],
-                    "delta": {"type": "input_json_delta", "partial_json": _anthropic_text(args)},
-                })
+            yield from feed_tool(
+                idx, call.get("id"), fn.get("name"),
+                fn.get("arguments") if fn.get("arguments") is not None else "")
+        # 旧式 function_call 增量：与 aggregate_stream 同一占位规则，name 与 arguments
+        # 都为空时跳过，否则客户端会等一个没有工具的 tool_use。
+        legacy = delta.get("function_call")
+        if isinstance(legacy, dict) and (legacy.get("name") or legacy.get("arguments")):
+            if not legacy_call_id:
+                legacy_call_id = wb_ids.new_id("toolu_")
+            yield from feed_tool(-1, legacy_call_id, legacy.get("name"),
+                                 legacy.get("arguments") or "")
         finish = choice.get("finish_reason")
         if finish:
             state["stop"] = _anthropic_stop_reason(finish)
@@ -2196,6 +2362,75 @@ def stream_responses_events(upstream, model, holder):
     if not holder.get("suppress_lifecycle"):
         yield ev("response.created", {"response": resp_obj("in_progress")})
         yield ev("response.in_progress", {"response": resp_obj("in_progress")})
+
+    def feed_call(idx, call_id, fn_name, fn_args):
+        """吃一片工具调用增量；tool_calls 与旧式 function_call 共用同一条开项路径。"""
+        # web_search / web_fetch 由反向代理执行，不转发给客户端
+        if idx in _internal_calls or (
+                _own_web_tools and fn_name
+                and wb_webtools.is_internal_tool(fn_name)):
+            entry = _internal_calls.setdefault(idx, {"name": fn_name, "arguments": ""})
+            if fn_name:
+                entry["name"] = fn_name
+            if fn_args:
+                entry["arguments"] += fn_args
+            return
+        if idx not in tool_calls_map:
+            out_idx = len(outputs)
+            outputs.append(None)
+            c_id = call_id or wb_ids.new_id("call_")
+            is_custom = bool(fn_name) and fn_name in custom_names
+            entry = {
+                "output_index": out_idx,
+                "id": c_id,
+                "name": fn_name,
+                "arguments": fn_args,
+                "custom": is_custom,
+                "item_id": wb_ids.new_id("ctc_" if is_custom else "fc_"),
+            }
+            tool_calls_map[idx] = entry
+            item = {
+                "id": entry["item_id"],
+                "status": "in_progress",
+                "call_id": c_id,
+                "name": fn_name,
+            }
+            if is_custom:
+                item["type"] = "custom_tool_call"
+                item["input"] = ""
+            else:
+                item["type"] = "function_call"
+                item["arguments"] = ""
+            # namespace 必须在 output_item.added 就带上（照 CiderCC-UwU proxy.mjs openItem 的做法），
+            # 事后才补只会改到 done，客户端早就从 added 事件派发过了。
+            stamp_namespace(item, ns_map)
+            yield ev("response.output_item.added", {
+                "output_index": out_idx,
+                "item": item,
+            })
+        else:
+            entry = tool_calls_map[idx]
+            if fn_name and not entry["name"]:
+                entry["name"] = fn_name
+                if fn_name in custom_names:
+                    entry["custom"] = True
+            if fn_args:
+                entry["arguments"] += fn_args
+                if entry.get("custom"):
+                    yield ev("response.custom_tool_call_input.delta", {
+                        "output_index": entry["output_index"],
+                        "item_id": entry["item_id"],
+                        "call_id": entry["id"],
+                        "delta": fn_args,
+                    })
+                else:
+                    yield ev("response.function_call_arguments.delta", {
+                        "output_index": entry["output_index"],
+                        "item_id": entry["item_id"],
+                        "call_id": entry["id"],
+                        "delta": fn_args,
+                    })
+
     for raw in upstream:
         hb = heartbeat_frame(raw)
         if hb is not None:
@@ -2239,78 +2474,22 @@ def stream_responses_events(upstream, model, holder):
                     "summary_index": 0, "delta": piece,
                 })
             for tc in delta.get("tool_calls") or []:
-                idx = tc.get("index", 0)
+                if not isinstance(tc, dict):
+                    continue
                 fn = tc.get("function") or {}
                 fn_name = fn.get("name") or ""
                 if fn_name:
                     fn_name = tool_alias.get(fn_name, fn_name)
-                fn_args = fn.get("arguments") or ""
-                call_id = tc.get("id") or ""
-                # web_search / web_fetch 由反向代理执行，不转发给客户端
-                if idx in _internal_calls or (
-                        _own_web_tools and fn_name
-                        and wb_webtools.is_internal_tool(fn_name)):
-                    entry = _internal_calls.setdefault(idx, {"name": fn_name, "arguments": ""})
-                    if fn_name:
-                        entry["name"] = fn_name
-                    if fn_args:
-                        entry["arguments"] += fn_args
-                    continue
-                if idx not in tool_calls_map:
-                    out_idx = len(outputs)
-                    outputs.append(None)
-                    c_id = call_id or wb_ids.new_id("call_")
-                    is_custom = bool(fn_name) and fn_name in custom_names
-                    entry = {
-                        "output_index": out_idx,
-                        "id": c_id,
-                        "name": fn_name,
-                        "arguments": fn_args,
-                        "custom": is_custom,
-                        "item_id": wb_ids.new_id("ctc_" if is_custom else "fc_"),
-                    }
-                    tool_calls_map[idx] = entry
-                    item = {
-                        "id": entry["item_id"],
-                        "status": "in_progress",
-                        "call_id": c_id,
-                        "name": fn_name,
-                    }
-                    if is_custom:
-                        item["type"] = "custom_tool_call"
-                        item["input"] = ""
-                    else:
-                        item["type"] = "function_call"
-                        item["arguments"] = ""
-                    # namespace 必须在 output_item.added 就带上（照 CiderCC-UwU proxy.mjs openItem 的做法），
-                    # 事后才补只会改到 done，客户端早就从 added 事件派发过了。
-                    stamp_namespace(item, ns_map)
-                    yield ev("response.output_item.added", {
-                        "output_index": out_idx,
-                        "item": item,
-                    })
-                else:
-                    entry = tool_calls_map[idx]
-                    if fn_name and not entry["name"]:
-                        entry["name"] = fn_name
-                        if fn_name in custom_names:
-                            entry["custom"] = True
-                    if fn_args:
-                        entry["arguments"] += fn_args
-                        if entry.get("custom"):
-                            yield ev("response.custom_tool_call_input.delta", {
-                                "output_index": entry["output_index"],
-                                "item_id": entry["item_id"],
-                                "call_id": entry["id"],
-                                "delta": fn_args,
-                            })
-                        else:
-                            yield ev("response.function_call_arguments.delta", {
-                                "output_index": entry["output_index"],
-                                "item_id": entry["item_id"],
-                                "call_id": entry["id"],
-                                "delta": fn_args,
-                            })
+                yield from feed_call(tc.get("index", 0), tc.get("id") or "",
+                                     fn_name, fn.get("arguments") or "")
+            # 旧式 function_call 增量：与 aggregate_stream 同一占位规则，空 name 与
+            # arguments 跳过；非空时走与 tool_calls 相同的开项与参数增量事件。
+            legacy = delta.get("function_call")
+            if isinstance(legacy, dict) and (legacy.get("name") or legacy.get("arguments")):
+                legacy_name = legacy.get("name") or ""
+                if legacy_name:
+                    legacy_name = tool_alias.get(legacy_name, legacy_name)
+                yield from feed_call(-1, "", legacy_name, legacy.get("arguments") or "")
             piece = delta.get("content")
             if piece:
                 if msg_index is None:

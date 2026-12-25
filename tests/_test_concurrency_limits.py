@@ -6,12 +6,12 @@ import io
 import json
 import os
 import sys
-import tempfile
 import types
 import unittest
 import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_accounts as accounts
 import wb_proxy as proxy
@@ -104,7 +104,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
             account.release_request("m")
         self.assertEqual(account.public()["activeRequests"], 0)
 
-        directory = tempfile.mkdtemp(prefix="concurrency-round-trip-")
+        directory = temp_dir("concurrency-round-trip-")
         pool = accounts.AccountPool(directory)
         path = os.path.join(directory, "uid-1.json")
         with open(path, "w", encoding="utf-8") as fh:
@@ -135,7 +135,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
         """名额满的账号要从选号路径里消失，退了名额再回来。"""
         account = self.account()
         account.concurrency_limit = 1
-        pool = accounts.AccountPool(tempfile.mkdtemp(prefix="cap-pick-"))
+        pool = accounts.AccountPool(temp_dir("cap-pick-"))
         pool.accounts = [account]
 
         self.assertIs(pool.pick(realm="cn", model="glm-5.3"), account,
@@ -232,7 +232,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
         """续写轮 429 换号时，名额跟着转到新账号。"""
         first = accounts.Account({"uid": "uid-a", "realm": "cn", "accessToken": "a"})
         second = accounts.Account({"uid": "uid-b", "realm": "cn", "accessToken": "b"})
-        pool = accounts.AccountPool(tempfile.mkdtemp(prefix="cap-follow-"))
+        pool = accounts.AccountPool(temp_dir("cap-follow-"))
         pool.accounts = [first, second]
         lease = proxy.SlotLease()
         replies = ["from-b",
@@ -291,7 +291,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
         first = accounts.Account({"uid": "uid-a", "realm": "cn", "accessToken": "a"})
         second = accounts.Account({"uid": "uid-b", "realm": "cn", "accessToken": "b"})
         first.concurrency_limit = 1
-        pool = accounts.AccountPool(tempfile.mkdtemp(prefix="cap-bound-"))
+        pool = accounts.AccountPool(temp_dir("cap-bound-"))
         pool.accounts = [first, second]
         pool.affinity.bind("sess", first.uid)
         self.assertTrue(first.acquire_request("glm-5.3"))
@@ -309,7 +309,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
         account = self.account()
         account.concurrency_limit = 1
         self.assertTrue(account.acquire_request("glm-5.3"))
-        pool = accounts.AccountPool(tempfile.mkdtemp(prefix="cap-debug-"))
+        pool = accounts.AccountPool(temp_dir("cap-debug-"))
         pool.accounts = [account]
         self.assertEqual(pool.unavailable_reason(account.uid, realm="cn",
                                                  model="glm-5.3"), "")

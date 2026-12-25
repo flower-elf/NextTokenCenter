@@ -6,7 +6,6 @@ import json
 import os
 import socket
 import sys
-import time
 import urllib.request
 from http.server import ThreadingHTTPServer
 
@@ -25,16 +24,29 @@ from wb_models import VIRTUAL_ALIAS_MODELS, seed_default_disabled, start_catalog
 from wb_translate import local_ip_addresses
 
 
+def _settings_error_exit(exc):
+    """设置文件坏了就没有可信的账号、Key 与面板密码；打印路径与原因后退出。"""
+    print()
+    print("  [ERROR] settings file is unreadable; wb-proxy did NOT start.")
+    print("          %s" % exc)
+    print("          Fix accounts/settings.json or restore a backup.")
+    print()
+    raise SystemExit(1)
+
+
 def main(gateway):
     args = _parse_cli_args(gateway)
     gateway._LISTEN_PORT = args.port
     _apply_cli_overrides(gateway, args)
     if _probe_running_instance(gateway, args):
         return
-    api_key_generated = _bootstrap_runtime(gateway, args)
-    if _report_first_run(gateway, args):
-        return
-    _log_startup_summary(gateway, args, api_key_generated)
+    try:
+        api_key_generated = _bootstrap_runtime(gateway, args)
+        if _report_first_run(gateway, args):
+            return
+        _log_startup_summary(gateway, args, api_key_generated)
+    except wb_settings.SettingsError as exc:
+        _settings_error_exit(exc)
     _serve_forever(gateway, args)
 
 def _parse_cli_args(gateway):
@@ -393,11 +405,14 @@ def _serve_forever(gateway, args):
     # 只有 socket 真正建立后才宣称在监听，绑定失败时不会打出与下面错误矛盾的行。
     # 日志报告请求路径实际执行的状态：面板可在启动后开启 Key 校验，只读 API_KEY
     # 会打出 "off"，而 /v1 全部被 401 拒绝。
-    if gateway.auth_required():
-        _panel_keys = [k for k in gateway.configured_keys() if k.get("enabled")]
-        _key_state = ("on (%d key(s) from the panel)" % len(_panel_keys)) if _panel_keys else "on (--api-key)"
-    else:
-        _key_state = "off"
+    try:
+        if gateway.auth_required():
+            _panel_keys = [k for k in gateway.configured_keys() if k.get("enabled")]
+            _key_state = ("on (%d key(s) from the panel)" % len(_panel_keys)) if _panel_keys else "on (--api-key)"
+        else:
+            _key_state = "off"
+    except wb_settings.SettingsError as exc:
+        _settings_error_exit(exc)
     gateway.log(f"listening  : http://{args.host}:{args.port}/v1  (api key: {_key_state})")
     gateway.log(f"dashboard  : http://{args.host}:{args.port}/")
     # handler 必须在进程存活期内保持引用：SetConsoleCtrlHandler 存的是裸指针，

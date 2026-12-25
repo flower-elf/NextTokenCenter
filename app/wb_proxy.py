@@ -21,7 +21,6 @@ try:
 except ValueError:
     MAX_CONCURRENT_CHAT = CHAT_SLOTS_FLOOR
 CHAT_SLOT_WAIT_SECONDS = float(os.environ.get("WB_CHAT_SLOT_WAIT", 30))
-import socket
 import sys
 import threading
 import time
@@ -178,11 +177,6 @@ def load_persisted_route():
 
 def realm_state_file():
     return wb_usage.realm_state_file()
-
-
-def credits_is_free(value):
-    """目录里的 credits 字符串表示免费时返回 True；未知值不算免费。"""
-    return str(value or "").strip().lower() in ("x0.00", "x0", "0", "0.00")
 
 
 # 只在单侧出口提供的模型。deepseek-v4.1-flash、hy3、glm-5.3 等两侧都提供，
@@ -386,7 +380,8 @@ def provider_counts():
 def resize_chat_slots(ready_accounts):
     """按账号池规模调整 chat 并发上限，仅在 WB_MAX_CONCURRENT_CHAT=auto 时生效。上限只增
     不减：在途请求持有旧信号量许可，缩小上限会让 BoundedSemaphore 抛 ValueError。
-    账号池在启动时加载一次，实际调用发生在监听开始之前。"""
+    启动与面板保存运行时设置都会调用本函数；提高上限会替换信号量对象，
+    在途请求的归还必须用 acquire 时拿到的那个引用（见 wb_http._with_chat_slot）。"""
     global _chat_slots, MAX_CONCURRENT_CHAT
     if not CHAT_SLOTS_AUTO:
         return MAX_CONCURRENT_CHAT
@@ -436,7 +431,7 @@ def apply_runtime_settings(startup=False):
 #: WB_PROXY_CATALOG_DIR 覆盖。
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(APP_DIR)
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 # 用量记账：每个上游响应都带 usage 块，网关同时为每个请求写一行 JSONL。
 # 默认目录在本脚本旁边，可用 --usage-dir 或 WB_PROXY_USAGE_DIR 覆盖。
 USAGE_DIR = os.environ.get("WB_PROXY_USAGE_DIR") \
@@ -457,24 +452,59 @@ WEB_CONTENT_TYPES = {
 # 会话只存在内存里，重启后浏览器需要重新登录。
 PANEL = wb_settings.PanelSessions()
 API_KEY_FILE_SET = False
+# 路由坏掉的 Key 条目每次都按 route 现算错误；日志只写一次，避免每个请求刷屏。
+_bad_key_logged = set()
+_bad_key_lock = threading.Lock()
+
+
 def configured_keys():
-    """面板管理的 API key，每次重新读取，面板修改立即生效。"""
-    try:
-        return wb_settings.api_keys(ACCOUNTS_DIR)
-    except Exception as exc:
-        log("could not read api keys: %s" % exc)
-        return []
+    """面板管理的 API key，每次重新读取，面板修改立即生效。读取失败向上抛，调用方
+    必须按「需要认证」处理，不能当成没有 Key。"""
+    keys = wb_settings.api_keys(ACCOUNTS_DIR)
+    for entry in keys:
+        problem = entry.get("route_error")
+        if not problem:
+            continue
+        marker = (entry.get("id"), problem)
+        with _bad_key_lock:
+            if marker in _bad_key_logged:
+                continue
+            _bad_key_logged.add(marker)
+        log("api key '%s' cannot be used: %s" % (entry.get("name") or "?", problem))
+    return keys
+
+
 def auth_required():
-    if wb_settings.auth_disabled(ACCOUNTS_DIR):
-        return False
-    if any(entry.get("enabled") for entry in configured_keys()):
+    try:
+        if wb_settings.auth_disabled(ACCOUNTS_DIR):
+            return False
+        panel_keys = configured_keys()
+    except Exception as exc:
+        # 读不出 Key 列表时按需要 Key 处理，鉴权不能因此静默放开。
+        log("could not read api keys: %s" % exc)
+        return True
+    if any(entry.get("enabled") for entry in panel_keys):
         return True
     return bool(API_KEY)
+
+
 def identify_key(supplied):
     """返回调用方使用的 key 条目，没有匹配时返回 None。面板配置了至少一个 key 后，这些
-    key 是唯一接受的凭据，启动参数里的本地 key 不能继续生效。"""
-    extra = () if configured_keys() else (API_KEY,)
-    return wb_settings.match_api_key(ACCOUNTS_DIR, supplied, extra_keys=extra)
+    key 是唯一接受的凭据，启动参数里的本地 key 不能继续生效。读取或匹配失败一律按
+    未认证处理，让请求得到 401，不让异常打断连接。"""
+    try:
+        panel_keys = configured_keys()
+    except Exception as exc:
+        log("could not read api keys: %s" % exc)
+        return None
+    extra = () if panel_keys else (API_KEY,)
+    try:
+        return wb_settings.match_api_key(ACCOUNTS_DIR, supplied, extra_keys=extra)
+    except Exception as exc:
+        log("could not match api key: %s" % exc)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # API Key 在日志里的显示名：多人共用网关时把 key 的 name 拼进日志行，未填 name 时用 id。
 # 只做只读查表；名单带短 TTL 缓存，避免每条请求都读 settings.json。
@@ -2058,9 +2088,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         # 按会话复用；缺了它渠道校验回 400 / code 11-128（conversation id missing）。
         try:
             req = wb_upstream_pool.Request(chat_url, data=attempt_data, method="POST",
-                                           headers=account.headers(
-                                               purpose="chat",
-                                               model=attempt_body.get("model") or model))
+                                           headers=account.headers(purpose="chat"))
         except BaseException:
             if lease is not None:
                 lease.drop(account, model)
@@ -2288,6 +2316,11 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                 time.sleep(min(0.3 * local_net_hits, 1.5))
                 continue
             if is_transient(exc):
+                if wb_upstream_pool.request_sent(exc):
+                    # 请求已完整发出：重发可能让上游重复计费，换号也不发第二次，
+                    # 由调用方按现有错误映射回 504/502。
+                    last_error = exc
+                    break
                 transient_hits += 1
                 if _retry_same_account(account, transient_retries):
                     tried.discard(account.uid)

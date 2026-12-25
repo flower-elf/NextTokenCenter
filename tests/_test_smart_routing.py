@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -16,7 +17,8 @@ import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-routing-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-routing-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -404,7 +406,7 @@ class SessionRotationTests(unittest.TestCase):
             wb_settings.set_session_rotation_megatokens, self.pool.dir, 100)
 
     def test_the_default_threshold_is_100_megatokens(self):
-        fresh = tempfile.mkdtemp(prefix="wb-default-")
+        fresh = temp_dir("wb-default-")
         self.assertEqual(wb_settings.session_rotation_megatokens(fresh), 100.0)
         self.assertEqual(wb_settings.session_rotation_tokens(fresh), 100000000.0)
         self.assertEqual(
@@ -484,6 +486,7 @@ class RuntimeSettingsTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-runtime-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
 
     def test_defaults(self):
         values = wb_settings.runtime_settings(self.dir)

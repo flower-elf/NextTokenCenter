@@ -117,8 +117,6 @@ class FingerprintFastPathTests(unittest.TestCase):
             if not old_has_fingerprint(text):
                 return text
             text = S.SANITIZE_OMO_JUNIOR_RE.sub(replacement, text)
-            for old, new in S.SANITIZE_REWRITES:
-                text = text.replace(old, new)
             text = S.SANITIZE_HDR_RE.sub("", text)
             if "cc_" in text:
                 prev = ""

@@ -2,14 +2,14 @@ import base64
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
 import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_TMP = tempfile.mkdtemp(prefix="wb-pool-backoff-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-pool-backoff-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
 

@@ -578,9 +578,9 @@ print()
 print("[4] checkpoint：日桶随状态落盘/加载，重启后逐字节一致")
 check("写盘成功", make_checkpoint())
 stored = cache_data()
-check("每个 kind 文件都是 schema=当前版本（v6）的 JSON 对象",
+check("每个 kind 文件都是 schema=当前版本（v7）的 JSON 对象",
       all(json.load(io.open(KIND_FILES[k], encoding="utf-8"))["schema"]
-          == U._USAGE_CACHE_SCHEMA and U._USAGE_CACHE_SCHEMA == 6
+          == U._USAGE_CACHE_SCHEMA and U._USAGE_CACHE_SCHEMA == 7
           for k in U._USAGE_CACHE_KINDS if os.path.exists(KIND_FILES[k])),
       U._USAGE_CACHE_SCHEMA)
 check("四个 kinds 都在",
@@ -1002,6 +1002,76 @@ check("checkpoint 关掉但日桶开着：结果与基线一致",
 check("checkpoint 关掉但日桶开着：日桶确实折了",
       bool(U._usage_snap_state[None]["days"]))
 cache_env()
+
+print()
+print("[12] 开关 关→写→开：窗口与冷扫描一致，检查点按开关校验")
+
+write_log(ROWS)
+write_pricing(PRICING)
+extra = row(TODAY0 + 600, "m-a", "u1", 130, 13)
+append_log([extra])
+cache_env_off()
+restart()
+EXPECTED = canon(live())
+
+# 先开着日桶折一遍，再关掉；关闭期间写入的行只进全时段半，日桶出现洞。
+cache_env(enabled=0, min_bytes=0, min_seconds=0, days=1)
+restart()
+live()
+during_off = row(TODAY0 + 700, "m-a", "u1", 140, 14)
+append_log([during_off])
+cache_env(enabled=0, days=0)
+U._usage_snapshot_uncached()
+U._compute_usage_analytics_uncached()
+with U._series_state_lock:
+    U._usage_series_state_ready(None)
+today_lo = window_start("today")
+truth_snap = canon(U._usage_snapshot_uncached(since=today_lo, until=None))
+truth_an = canon(U._compute_usage_analytics_uncached(since=today_lo,
+                                                     until=None))
+truth_ts = canon(U.usage_timeseries(realm="all", range="custom",
+                                    since=today_lo, until=None, ttl=0))
+
+cache_env(enabled=0, days=1)
+got_snap = canon(U._usage_snapshot_uncached(since=today_lo, until=None))
+check("重新打开日桶：快照窗口与冷扫描逐字节一致", got_snap == truth_snap,
+      first_diff(truth_snap, got_snap))
+got_an = canon(U._compute_usage_analytics_uncached(since=today_lo, until=None))
+check("重新打开日桶：analytics 窗口与冷扫描逐字节一致", got_an == truth_an,
+      first_diff(truth_an, got_an))
+got_ts = canon(U.usage_timeseries(realm="all", range="custom",
+                                  since=today_lo, until=None, ttl=0))
+check("重新打开日桶：时间序列与冷扫描逐字节一致", got_ts == truth_ts,
+      first_diff(truth_ts, got_ts))
+
+cache_env_off()
+restart()
+EXPECTED = canon(live())
+
+cache_env(enabled=1, min_bytes=0, min_seconds=0, days=1)
+restart()
+live()
+data = cache_data()
+check("三类状态的 checkpoint 都记下开关",
+      all(entry.get("day_buckets") is True
+          for kind in ("snapshot", "analytics", "series")
+          for entry in data[kind]),
+      [(kind, [e.get("day_buckets") for e in data[kind]])
+       for kind in ("snapshot", "analytics", "series")])
+for kind in ("snapshot", "analytics", "series"):
+    entry = days_path(data, kind, None)
+    entry["day_buckets"] = False
+    day = newest_day(data, kind)
+    if kind == "analytics":
+        day["summary"]["requests"] += 1000
+    else:
+        day["requests"] += 1000
+save_cache(data)
+cache_env_nowrite()
+restart()
+got = canon(live())
+check("开关对不上的 checkpoint 整份重折，窗口回到真值", got == EXPECTED,
+      first_diff(EXPECTED, got))
 
 shutil.rmtree(_TMP, ignore_errors=True)
 print()

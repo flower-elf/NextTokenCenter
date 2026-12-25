@@ -89,11 +89,66 @@ _lock = threading.RLock()
 # 路径到 mtime_ns、文件大小与解析结果的映射：请求路径每次都要读设置，文件
 # 未变时直接复制上次解析的结果，省掉打开文件与解析 JSON。
 _load_cache = {}
+# 设置事务：面板一次保存里的读写先落在当前线程的内存副本上，全部字段校验通过
+# 后调用 commit() 一次落盘。任何提前返回都不写磁盘，见 SettingsTransaction。
+_staging = threading.local()
 
 
 class SettingsError(Exception):
     """accounts/settings.json 读不出来时抛出，消息里带文件路径。解析失败绝不能退回空字典：
     那会让面板密码回到默认的 "admin"，紧随其后的 save() 会把空字典写回磁盘。"""
+
+
+def _current_transaction(accounts_dir):
+    """当前线程针对该目录的设置事务；没有时返回 None。"""
+    transaction = getattr(_staging, "transaction", None)
+    if transaction is None:
+        return None
+    if transaction.accounts_dir != os.path.abspath(os.fspath(accounts_dir)):
+        return None
+    return transaction
+
+
+class SettingsTransaction(object):
+    """把一段读改写收进内存副本，commit() 时一次写盘。
+
+    面板保存要保证「返回 400 的请求不产生任何写入」：所有 setter 在副本上运行，
+    任何校验失败直接丢弃副本。提交前不会碰 settings.json，也不会更新解析缓存。
+    """
+
+    def __init__(self, accounts_dir):
+        self.accounts_dir = os.path.abspath(os.fspath(accounts_dir))
+        self._previous = None
+        self._data = None
+        self._dirty = False
+        self._active = False
+
+    def __enter__(self):
+        self._previous = getattr(_staging, "transaction", None)
+        self._data = copy.deepcopy(load(self.accounts_dir))
+        self._dirty = False
+        _staging.transaction = self
+        self._active = True
+        return self
+
+    def commit(self):
+        """把副本写回磁盘；没有发生写入时什么都不做。"""
+        if not self._active:
+            return
+        _staging.transaction = self._previous
+        self._active = False
+        if self._dirty:
+            save(self.accounts_dir, self._data)
+
+    def rollback(self):
+        if not self._active:
+            return
+        _staging.transaction = self._previous
+        self._active = False
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.rollback()
+        return False
 
 
 def settings_path(accounts_dir):
@@ -119,6 +174,9 @@ def load(accounts_dir):
     """读取持久化的设置，新安装返回空字典。文件缺失视为新安装，其他情况一律抛
     SettingsError。读取与写入持有同一把锁：Windows 上读方保持文件打开会让写方的
     os.replace() 以 WinError 5 失败。"""
+    transaction = _current_transaction(accounts_dir)
+    if transaction is not None:
+        return copy.deepcopy(transaction._data)
     path = settings_path(accounts_dir)
     with _lock:
         try:
@@ -175,6 +233,11 @@ def save(accounts_dir, data):
     if any(key in data for key in RETIRED_SETTINGS_KEYS):
         data = {key: value for key, value in data.items()
                 if key not in RETIRED_SETTINGS_KEYS}
+    transaction = _current_transaction(accounts_dir)
+    if transaction is not None:
+        transaction._data = copy.deepcopy(data)
+        transaction._dirty = True
+        return settings_path(accounts_dir)
     with _lock:
         if accounts_dir not in _SAVED_DIRS:
             os.makedirs(accounts_dir, exist_ok=True)
@@ -586,10 +649,22 @@ def _clean_key_entry(entry):
     raw_route = entry.get("route")
     if raw_route is None:
         # 旧版本按 realm 绑定 Key；没有 route 时把它迁成单渠道路由，不能静默
-        # 回落成「跟随面板默认路由」。
+        # 回落成「跟随面板默认路由」。认不出的旧 realm 保持未绑定，由面板默认路由决定。
         legacy = str(entry.get("realm") or "").strip().lower()
         raw_route = [legacy] if legacy in wb_channels.ids() else None
-    route = list(wb_channels.parse_route(raw_route))
+    try:
+        route = list(wb_channels.parse_route(raw_route))
+        route_error = ""
+    except ValueError as exc:
+        # 手改出来的未知渠道：保留原值让条目仍按「已配置」计数，但标记为不可用。
+        # 不能静默降级成空路由，否则这把 Key 会继承面板默认出口并通过认证。
+        route_error = str(exc)
+        if isinstance(raw_route, str):
+            route = [raw_route.strip()] if raw_route.strip() else []
+        elif isinstance(raw_route, (list, tuple)):
+            route = [str(item).strip() for item in raw_route if str(item).strip()]
+        else:
+            route = []
     try:
         concurrency = int(entry.get("concurrency_limit") or entry.get("max_concurrency") or 0)
     except (TypeError, ValueError):
@@ -601,6 +676,7 @@ def _clean_key_entry(entry):
         "key": key,
         # 空列表表示跟随面板默认路由
         "route": route,
+        "route_error": route_error,
         "models": clean_model_patterns(entry.get("models")),
         "concurrency_limit": concurrency,
         "enabled": False if deleted_at else entry.get("enabled", True) is not False,
@@ -751,7 +827,11 @@ def set_api_keys(accounts_dir, keys, delete_ids=None):
                 continue
             cleaned.append(_retired_key_entry(old))
         data = load(accounts_dir)
-        data["api_keys"] = cleaned
+        # route_error 是读取时按 route 现算的派生字段，不写回文件。
+        data["api_keys"] = [
+            {key: value for key, value in entry.items() if key != "route_error"}
+            for entry in cleaned
+        ]
         # 单 Key 字段现在是派生数据，移除它们以保证只有一个数据源，列表也
         # 能在重启后保留。
         data.pop("api_key", None)
@@ -768,8 +848,9 @@ def match_api_key(accounts_dir, supplied, extra_keys=()):
         return None
     for entry in api_keys(accounts_dir):
         # 已删除条目存储时 enabled 就是 False，显式检查可防止手改的
-        # settings.json 把它重新启用。
+        # settings.json 把它重新启用。路由坏的条目留在列表里参与计数，但永不作凭据。
         if entry["enabled"] and not entry.get("deleted_at") \
+                and not entry.get("route_error") \
                 and _secure_equals(supplied, entry["key"]):
             out = dict(entry)
             out["source"] = "panel"
@@ -2698,23 +2779,27 @@ class PanelSessions(object):
         self._tokens = {}
         self._lock = threading.RLock()
 
+    def _prune(self, now):
+        for token, expiry in list(self._tokens.items()):
+            if expiry < now:
+                del self._tokens[token]
+
     def create(self):
         token = secrets.token_urlsafe(24)
+        now = time.time()
         with self._lock:
-            self._tokens[token] = time.time() + self.ttl
+            # 过期的会话不会再被出示时也要清掉，否则登录一次就多留一条，直到进程重启。
+            self._prune(now)
+            self._tokens[token] = now + self.ttl
         return token
 
     def valid(self, token):
         if not token:
             return False
         with self._lock:
-            expiry = self._tokens.get(token)
-            if not expiry:
-                return False
-            if expiry < time.time():
-                self._tokens.pop(token, None)
-                return False
-            return True
+            now = time.time()
+            self._prune(now)
+            return token in self._tokens
 
     def revoke(self, token):
         if not token:

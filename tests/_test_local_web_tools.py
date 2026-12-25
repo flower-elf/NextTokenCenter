@@ -8,10 +8,11 @@ import ipaddress
 import json
 import os
 import sys
-import tempfile
+import time
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_proxy as proxy
 import wb_chat_routes as C
@@ -21,7 +22,7 @@ import wb_translate as T
 import wb_webtools as W
 
 # 仓库里的 accounts/ 与 usage/ 归正在跑的网关用：这个进程一律指向临时目录。
-_TMP_HOME = tempfile.mkdtemp(prefix="wb-webtools-")
+_TMP_HOME = temp_dir("wb-webtools-")
 proxy.ACCOUNTS_DIR = _TMP_HOME
 proxy.USAGE_DIR = os.path.join(_TMP_HOME, "usage")
 proxy.USAGE_LOG = os.path.join(proxy.USAGE_DIR, "usage.jsonl")
@@ -355,6 +356,33 @@ check("the stream ends in response.failed, not an endless loop",
       "event: response.failed" in body2b, body2b[-200:])
 
 print()
+print("[6c] a hard round limit stops the loop without a second upstream call")
+
+hard_calls = {"n": 0}
+
+
+def hard_body(body, session_key=None, target_realm=None, **kwargs):
+    hard_calls["n"] += 1
+    return FakeUpstream(sse(TOOL_CHUNKS)), FakeAccount(), body.get("reasoning_effort")
+
+
+handler2c = FakeHandler()
+with mock.patch.multiple(proxy, open_upstream=hard_body), \
+        mock.patch.multiple(U, record_usage=lambda *a, **k: None,
+                            record_error=lambda *a, **k: None), \
+        mock.patch.object(W, "round_limit_hard", lambda: 0), \
+        mock.patch.object(W, "execute", lambda name, args: "results"):
+    handler2c._responses_stream_response(
+        FakeUpstream(sse(TOOL_CHUNKS)), "deepseek-v4.1-flash", set(), {}, "fp",
+        FakeAccount(), 0.0, None, base_body=dict(chat_body),
+        session_key="sess", realm="intl", lease=proxy.SlotLease())
+
+body2c = b"".join(handler2c.written).decode("utf-8", "replace")
+check("the hard limit stops before any follow-up", hard_calls["n"] == 0, hard_calls["n"])
+check("the hard limit also ends in response.failed",
+      "event: response.failed" in body2c, body2c[-200:])
+
+print()
 print("[7] the search is visible as a card, and cited as a source")
 
 SAMPLE = ("Search results for: cats" + chr(10) + chr(10)
@@ -489,7 +517,7 @@ check("the stream still completes", "event: response.completed" in body3, body3[
 print()
 print("[11] the switch: settings, injection, and no private marker upstream")
 
-_tmpdir = tempfile.mkdtemp(prefix="wb-webtools-")
+_tmpdir = temp_dir("wb-webtools-")
 check("the switch is off on a fresh install",
       proxy.wb_settings.local_web_tools(_tmpdir) is False)
 check("the setting round-trips",
@@ -845,6 +873,34 @@ check("ipv6 loopback is not public", W._ip_is_public("::1") is False)
 check("ipv4-mapped loopback is not public", W._ip_is_public("::ffff:127.0.0.1") is False)
 check("telecom CGNAT is not public", W._ip_is_public("100.64.0.1") is False)
 check("a public resolver address is public", W._ip_is_public("2001:4860:4860::8888") is True)
+
+print()
+print("[16b] _strip_tags stays linear on unterminated script blocks")
+
+_strip_cases = [
+    ("tags around text",
+     "<p>Keep <b>this</b></p><script>drop()</script><style>x{}</style>"
+     "<noscript>no</noscript><div>tail</div>",
+     ("Keep", "this", "tail"), ("drop", "x{}", "no")),
+    ("attributes on the opening tag",
+     '<SCRIPT type="text/javascript">bad()</SCRIPT><p>ok</p>',
+     ("ok",), ("bad",)),
+    ("an unterminated block discards the remainder",
+     "<p>before</p><script>never closed here",
+     ("before",), ("never closed",)),
+]
+for label, raw, kept, dropped in _strip_cases:
+    cleaned = W._strip_tags(raw)
+    check("text survives and blocks are removed (%s)" % label,
+          all(word in cleaned for word in kept)
+          and all(word not in cleaned for word in dropped), cleaned)
+
+_big_unterminated = "<script>" * 25000   # 200 KB，全部未闭合
+_started = time.perf_counter()
+_big_out = W._strip_tags(_big_unterminated)
+_elapsed = time.perf_counter() - _started
+check("a 200 KB unterminated script run strips within 2 s", _elapsed < 2.0, _elapsed)
+check("nothing survives the unterminated blocks", _big_out == "", repr(_big_out[:40]))
 
 print()
 print("[17] the web tools egress proxy is configurable")

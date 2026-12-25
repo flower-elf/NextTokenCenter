@@ -14,10 +14,13 @@ Run with: python tests/_test_media_client.py
 """
 import io
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -61,6 +64,42 @@ class FakeResponse(object):
 
     def __exit__(self, *exc_info):
         return False
+
+
+class FakeHTTPResponse(object):
+    def __init__(self, body=b"", headers=None, status=200):
+        self._body = body
+        self._headers = headers or {}
+        self.status = status
+
+    def getheader(self, name, default=None):
+        for key, value in self._headers.items():
+            if key.lower() == name.lower():
+                return value
+        return default
+
+    def read(self, amount=None):
+        if amount is None:
+            return self._body
+        return self._body[:amount]
+
+
+class FakePinnedConnection(object):
+    """`_connection_for` 的替身：记录请求，返回预置响应。"""
+
+    def __init__(self, response):
+        self.response = response
+        self.requests = []
+        self.closed = False
+
+    def request(self, method, target, headers=None):
+        self.requests.append((method, target, headers or {}))
+
+    def getresponse(self):
+        return self.response
+
+    def close(self):
+        self.closed = True
 
 
 def http_error(code, body):
@@ -290,17 +329,60 @@ class FetchBytesTests(unittest.TestCase):
             else:
                 raise AssertionError("应当抛 MediaError")
 
+    def test_non_image_body_is_upstream(self):
+        """200 的 HTML 错误页不能当成图片转成 base64。"""
+        fake = FakeUrlopen(FakeResponse(b"<html>error</html>",
+                                       headers={"Content-Type": "text/html"}))
+        with mock.patch.object(C.wb_accounts, "urlopen", fake):
+            try:
+                C.fetch_bytes(FakeAccount(), "https://cos/x.png")
+            except M.MediaError as exc:
+                self.assertEqual(exc.code, "UPSTREAM")
+                self.assertIn("不是图片", exc.message)
+            else:
+                raise AssertionError("应当抛 MediaError")
+
 
 class DownloadTests(unittest.TestCase):
     def test_writes_mp4(self):
         fake = FakeUrlopen(FakeResponse(b"\x00\x00\x00\x18ftypmp42"))
         dest = os.path.join(_TMP.name, "out")
         with mock.patch.object(C.wb_accounts, "urlopen", fake):
-            path = C.download_video(FakeAccount(), "https://cos/a.mp4", dest, index=2)
+            path = C.download_video(FakeAccount(), "https://cos/a.mp4", dest,
+                                    index=2, task_id="vid_a")
         self.assertTrue(path.endswith("-2.mp4"))
         self.assertTrue(os.path.isfile(path))
         with open(path, "rb") as handle:
             self.assertEqual(handle.read(), b"\x00\x00\x00\x18ftypmp42")
+
+    def test_non_mp4_body_is_upstream(self):
+        fake = FakeUrlopen(FakeResponse(b"<html>error</html>",
+                                       headers={"Content-Type": "text/html"}))
+        with mock.patch.object(C.wb_accounts, "urlopen", fake):
+            try:
+                C.download_video(FakeAccount(), "https://cos/a.mp4", _TMP.name)
+            except M.MediaError as exc:
+                self.assertEqual(exc.code, "UPSTREAM")
+                self.assertIn("不是 mp4", exc.message)
+            else:
+                raise AssertionError("应当抛 MediaError")
+
+    def test_task_id_keeps_files_apart(self):
+        """同一秒完成的两个任务写不同文件名，后一个不能覆盖前一个。"""
+        first = b"\x00\x00\x00\x18ftypmp41"
+        second = b"\x00\x00\x00\x18ftypmp42"
+        fake = FakeUrlopen(FakeResponse(first), FakeResponse(second))
+        dest = os.path.join(_TMP.name, "distinct")
+        with mock.patch.object(C.wb_accounts, "urlopen", fake):
+            path_a = C.download_video(FakeAccount(), "https://cos/a.mp4", dest,
+                                      index=0, task_id="vid_a")
+            path_b = C.download_video(FakeAccount(), "https://cos/b.mp4", dest,
+                                      index=0, task_id="vid_b")
+        self.assertNotEqual(path_a, path_b)
+        with open(path_a, "rb") as handle:
+            self.assertEqual(handle.read(), first)
+        with open(path_b, "rb") as handle:
+            self.assertEqual(handle.read(), second)
 
     def test_empty_body_is_an_error(self):
         fake = FakeUrlopen(FakeResponse(b""))
@@ -361,24 +443,60 @@ class InputImageTests(unittest.TestCase):
 
     def test_public_url_is_downloaded_and_encoded(self):
         png = b"\x89PNG\r\n\x1a\n" + b"x" * 32
-        fake_opener = mock.MagicMock()
-        response = FakeResponse(png, headers={"Content-Type": "image/png"})
-        response.headers = {"Content-Type": "image/png"}
-        fake_opener.open.return_value = response
-        with mock.patch.object(C, "assert_public_url"), \
-                mock.patch.object(C, "_no_redirect_opener", return_value=fake_opener):
+        connection = FakePinnedConnection(
+            FakeHTTPResponse(png, headers={"Content-Type": "image/png"}))
+        with mock.patch.object(C, "assert_public_url", return_value=[]), \
+                mock.patch.object(C, "_connection_for", return_value=connection):
             out = C.resolve_input_image("https://8.8.8.8/a.png")
         self.assertTrue(out.startswith("data:image/png;base64,"))
+        self.assertEqual(connection.requests[0][0], "GET")
+        self.assertEqual(connection.requests[0][1], "/a.png")
+        self.assertTrue(connection.closed)
 
     def test_mime_falls_back_to_sniffing(self):
         jpeg = b"\xff\xd8\xff" + b"y" * 32
-        fake_opener = mock.MagicMock()
-        response = FakeResponse(jpeg, headers={"Content-Type": "application/octet-stream"})
-        fake_opener.open.return_value = response
-        with mock.patch.object(C, "assert_public_url"), \
-                mock.patch.object(C, "_no_redirect_opener", return_value=fake_opener):
+        connection = FakePinnedConnection(
+            FakeHTTPResponse(jpeg, headers={"Content-Type": "application/octet-stream"}))
+        with mock.patch.object(C, "assert_public_url", return_value=[]), \
+                mock.patch.object(C, "_connection_for", return_value=connection):
             out = C.resolve_input_image("https://8.8.8.8/a.bin")
         self.assertTrue(out.startswith("data:image/jpeg;base64,"))
+
+    def test_dns_is_resolved_once_and_pinned(self):
+        """校验用的地址就是连接用的地址：第二次解析返回内网地址也影响不到它。"""
+        public = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                  ("93.184.216.34", 443))
+        private = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                   ("127.0.0.1", 443))
+        calls = []
+
+        def resolve(host, port, **kwargs):
+            calls.append((host, port))
+            return [public] if len(calls) == 1 else [private]
+
+        connection = FakePinnedConnection(
+            FakeHTTPResponse(b"\x89PNG\r\n\x1a\n" + b"x" * 8,
+                             headers={"Content-Type": "image/png"}))
+        pinned = {}
+
+        def connection_for(parsed, addresses, timeout):
+            pinned["addresses"] = addresses
+            return connection
+
+        with mock.patch.object(C.socket, "getaddrinfo", side_effect=resolve), \
+                mock.patch.object(C, "_connection_for", side_effect=connection_for):
+            data, _content_type = C._read_input_image("https://rebind.test/a.png")
+        self.assertTrue(data.startswith(b"\x89PNG"))
+        self.assertEqual(calls, [("rebind.test", 443)])
+        self.assertEqual(pinned["addresses"], [public])
+
+    def test_redirect_is_refused(self):
+        connection = FakePinnedConnection(FakeHTTPResponse(status=302))
+        with mock.patch.object(C, "assert_public_url", return_value=[]), \
+                mock.patch.object(C, "_connection_for", return_value=connection):
+            code = self._code(lambda: C._read_input_image("https://8.8.8.8/a.png"))
+        self.assertEqual(code, "INVALID_ARGS")
+        self.assertTrue(connection.closed)
 
     def test_sniff_image_mime(self):
         self.assertEqual(C.sniff_image_mime(b"\x89PNG\r\n\x1a\n"), "image/png")
@@ -386,6 +504,7 @@ class InputImageTests(unittest.TestCase):
         self.assertEqual(C.sniff_image_mime(b"GIF89a"), "image/gif")
         self.assertEqual(C.sniff_image_mime(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp")
         self.assertEqual(C.sniff_image_mime(b"BM\0\0"), "image/bmp")
+        self.assertIsNone(C.sniff_image_mime(b"????", fallback=None))
         self.assertEqual(C.sniff_image_mime(b"????"), "image/png")
 
     def _code(self, callable_obj):
@@ -394,6 +513,45 @@ class InputImageTests(unittest.TestCase):
         except M.MediaError as exc:
             return exc.code
         return None
+
+
+class PinnedConnectionTests(unittest.TestCase):
+    def test_connects_to_the_given_address_and_keeps_host_header(self):
+        """连接目标用校验过的 IP，Host 头仍是原主机名。"""
+        seen = {}
+
+        class Probe(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen["host"] = self.headers.get("Host")
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Probe)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                      ("127.0.0.1", port))]
+        connection = C._PinnedHTTPConnection("example.test", port, addresses, timeout=5)
+        try:
+            connection.request("GET", "/probe")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b"ok")
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(seen["host"], "example.test:%d" % port)
 
 
 class MediaModelFetchTests(unittest.TestCase):

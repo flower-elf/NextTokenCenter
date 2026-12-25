@@ -7,11 +7,11 @@ import io
 import json
 import os
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-recent-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-recent-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -231,6 +231,58 @@ check("limit 被读进来", payload["limit"] == 20, payload["limit"])
 status, payload = FakeRequest()._get_usage_recent({"realm": ["intl"], "limit": ["abc"]})
 check("limit 非法时改用 100", payload["limit"] == 100, payload["limit"])
 check("未给条件时返回全部", payload["total"] == 4, payload["total"])
+
+print()
+print("[10] 只有时间窗时，索引路径与全量路径逐字一致")
+
+# at 与文件顺序故意不一致：行在请求结束时追加，并发下后写先完成是真实情形，
+# 反向扫描不能拿 at < since 当停止条件。
+rows2 = [
+    row(TODAY0 + 300, "m-300"),
+    row(TODAY0 + 200, "m-200", realm="cn", key_id="k2"),
+    row(TODAY0 + 400, "m-400"),
+    row(TODAY0 + 100, "m-100", ip="192.168.2.1"),
+    row(TODAY0 + 500, "m-500"),
+]
+with io.open(proxy.USAGE_LOG, "w", encoding="utf-8") as fh:
+    for item in rows2:
+        fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+R._recent_window_state.clear()
+
+_real_window_total = R._recent_window_total
+
+
+def full_path_page(limit, page_no, filters):
+    """强制走整份解析的旧路径，返回与 new 路径同形的 JSON 文本。"""
+    R._recent_window_total = lambda *a, **k: None
+    try:
+        return json.dumps(R.recent_usage(limit=limit, page=page_no,
+                                         filters=filters), ensure_ascii=False)
+    finally:
+        R._recent_window_total = _real_window_total
+
+
+wanted_windows = [
+    U.usage_filters(range="today"),
+    U.usage_filters(range="custom", since=TODAY0 + 150, until=TODAY0 + 350),
+    U.usage_filters(range="custom", until=TODAY0 + 250),
+]
+for filters in wanted_windows:
+    for page_no, limit in ((1, 2), (2, 2), (99, 2), (1, 100)):
+        got = json.dumps(R.recent_usage(limit=limit, page=page_no,
+                                        filters=filters), ensure_ascii=False)
+        want = full_path_page(limit, page_no, filters)
+        check("窗口 %r 第 %d 页 limit=%d 逐字节一致"
+              % (filters, page_no, limit), got == want,
+              (got[:200], want[:200]))
+check("时间窗索引真的折起来了",
+      R._recent_window_state.get("offset", 0) > 0,
+      R._recent_window_state.get("offset"))
+custom = R.recent_usage(limit=100, filters=wanted_windows[1])
+check("乱序 at 的窗口结果按文件倒序",
+      [r["model"] for r in custom["rows"]] == ["m-200", "m-300"],
+      [r["model"] for r in custom["rows"]])
+check("乱序 at 的窗口总数正确", custom["total"] == 2, custom["total"])
 
 print()
 print("PASS=%d FAIL=%d" % (PASS, FAIL))

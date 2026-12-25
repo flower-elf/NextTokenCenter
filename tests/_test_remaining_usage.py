@@ -3,14 +3,14 @@ import json
 import os
 import pathlib
 import sys
-import tempfile
 import threading
 import time
 import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_TMP = tempfile.mkdtemp(prefix="wb-remaining-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-remaining-")
 ACCOUNTS_DIR = os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -834,7 +834,7 @@ class RemainingUsageTests(unittest.TestCase):
         索引同样会写错目录（换目录后每次冷启动都要重扫一遍日志）。
         """
         import wb_activity
-        directory = tempfile.mkdtemp(prefix="wb-usage-dir-")
+        directory = temp_dir("wb-usage-dir-")
         old = (P.USAGE_DIR, P.USAGE_LOG, P.LIMIT_EVENTS_FILE,
                P.ESTIMATE_DAILY_FILE, P.RECENT_INDEX_FILE)
         old_activity = wb_activity.data_dir()
@@ -1206,7 +1206,7 @@ class RemainingPriorityTests(unittest.TestCase):
         restart_fold()
 
     def _pool(self, accounts, weights=None):
-        directory = tempfile.mkdtemp(prefix="remaining-priority-")
+        directory = temp_dir("remaining-priority-")
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
         if weights is not None:

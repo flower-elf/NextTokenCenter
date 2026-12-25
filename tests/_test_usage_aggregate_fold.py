@@ -23,11 +23,11 @@
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_pricing
 import wb_proxy as P
@@ -107,7 +107,7 @@ class AggregateHarness(unittest.TestCase):
     """一份现造的小日志：策略分支 / 时间线分支 / 内置快照 / 没价 / 失败 / 中止。"""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="wb-agg-fold-")
+        self.tmp = temp_dir("wb-agg-fold-")
         self.accounts = os.path.join(self.tmp, "accounts")
         os.makedirs(self.accounts, exist_ok=True)
         self._prev_data = wb_pricing.data_dir()
@@ -671,12 +671,13 @@ class RowResultMemoTests(AggregateHarness):
             self.assertEqual(
                 U._row_cost(empty, pricing, True),
                 wb_pricing.cost_for_row(empty, details=False, enabled=True))
-        # 字段不可哈希（坏行）：两边都从同一处抛 TypeError，记忆不抢先。
+        # 字段不可哈希（坏行）：计价入口把非字符串 model 当未定价，两条路一致，
+        # 记忆表不因为拿它做键而抛异常。
         bad = {"model": ["x"], "at": T0}
-        with self.assertRaises(TypeError):
-            U._row_cost(bad, pricing, True)
-        with self.assertRaises(TypeError):
-            wb_pricing.cost_for_row(bad, details=False, enabled=True)
+        miss = U._row_cost(bad, pricing, True)
+        self.assertFalse(miss["known"])
+        self.assertEqual(
+            miss, wb_pricing.cost_for_row(bad, details=False, enabled=True))
         # 价表读不出来（_pricing_inputs 返回 None）时不进表，照旧现算。
         self.assertEqual(U._row_cost(dict(self.rows[0]), None, True),
                          wb_pricing.cost_for_row(dict(self.rows[0]),

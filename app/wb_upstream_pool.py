@@ -168,10 +168,36 @@ class PoolBypass(Exception):
     （URL/代理不受支持）和「收到 3xx 需要跟随」两种情形，错误与重定向语义都交回 urllib。"""
 
 
+_SEND_PHASE_ATTR = "_wb_upstream_send_phase"
+
+
+def mark_send_phase(error):
+    """标记「连接建立或发送阶段」失败：请求体没有完整交给对端，上层可以安全重发。"""
+    try:
+        setattr(error, _SEND_PHASE_ATTR, True)
+    except Exception:
+        pass
+    return error
+
+
+def request_sent(error):
+    """这次失败是否发生在请求完整发出之后。
+
+    urllib 只在发送阶段把 OSError 包成 URLError，「URLError 且不是 HTTPError」即请求
+    没发完；池层抛出的原异常由 mark_send_phase 打标。无法判定的异常按已发出处理，
+    上层因此不会重发有副作用的请求。
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return True
+    if isinstance(error, urllib.error.URLError):
+        return False
+    return not bool(getattr(error, _SEND_PHASE_ATTR, False))
+
+
 class _StaleConnection(Exception):
     """复用连接被对端关掉导致的失败。phase 是 "send"（请求体没发完）或 "response"（请求已完整发出、
-    状态行没读到）；只有前者对任意方法都可安全重试，后者仅对无副作用的 GET/HEAD 重试。original 是
-    原始异常，重试也失败时上抛它，保持错误形状不变。"""
+    状态行没读到）。池层只对无副作用的 GET/HEAD 重试；其余方法把原异常交回调用方，由上层按
+    失败阶段决定。original 是原始异常，保持错误形状不变。"""
 
     def __init__(self, original, phase):
         Exception.__init__(self, str(original))
@@ -622,8 +648,8 @@ def egress_key(url, proxy=""):
 def urlopen(req, timeout=30, proxy=""):
     """连接池版 urlopen，签名与 wb_accounts.urlopen 一致。失败语义与 urllib 一致：HTTP >= 400 抛
     HTTPError（body 已读好，挂在 BytesIO 上），发送阶段的 OSError 抛 URLError，其余 http.client 异常
-    原样上抛。复用连接被对端关掉时只重试一次，且改用新连接：发送阶段失败时请求体没有发完，任意方法
-    都可重试；状态行阶段失败说明请求已完整发出，只有 GET/HEAD 允许重试。"""
+    原样上抛。复用连接被对端关掉时只重试一次，且改用新连接，仅限 GET/HEAD：发送阶段也可能已经把
+    完整请求交给对端，POST 的重发由上层按失败阶段决定（见 request_sent）。"""
     scheme, host, port, selector = _target_parts(req.full_url)
     proxy_raw = str(proxy or "").strip()
     # 系统旁路清单命中时按直连处理（键也回到直连的池）——与 urllib 一致。
@@ -648,6 +674,8 @@ def urlopen(req, timeout=30, proxy=""):
             resp = _exchange(conn, req, selector, scheme, proxy_info, key, reused)
         except _StaleConnection as stale:
             _POOL.discard(conn)
+            if stale.phase == "send":
+                mark_send_phase(stale.original)
             # 只重试 GET/HEAD：发送阶段也可能已经把完整请求交给了对端，
             # 对 POST 重发有重复计费或重复签到的风险，宁可把错误上抛。
             if (reused and replayable and not retried
@@ -726,7 +754,7 @@ def open_ordered(url, method, headers, body=None, timeout=30, proxy="",
             else:
                 conn.close()
             if reused and _stale_connection_error(err):
-                raise
+                raise mark_send_phase(err)
             raise urllib.error.URLError(err) from None
         except Exception:
             if pooled:

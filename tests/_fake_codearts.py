@@ -564,12 +564,13 @@ class _Handler(BaseHTTPRequestHandler):
                 "base_url": "https://example.test", "models": state.benefit_models}})
             return
         if path == "/snap-manager/v1/statistics/plugin":
+            now = time.time()
             self._send_json(200, {
                 "metrics": state.credit_metrics,
                 "model_metrics": state.model_metrics,
                 "package": state.package,
-                "start_date": "2026-10-31",
-                "end_date": "2026-12-01",
+                "start_date": time.strftime("%Y-%m-%d", time.localtime(now - 30 * 86400)),
+                "end_date": time.strftime("%Y-%m-%d", time.localtime(now + 30 * 86400)),
             })
             return
         if path == "/v1/ops/delivery":

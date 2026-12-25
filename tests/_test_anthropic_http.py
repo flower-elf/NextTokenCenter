@@ -6,7 +6,6 @@ import base64
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -18,9 +17,10 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+from _isolated_dirs import temp_dir  # noqa: E402
 import _lifecycle as life  # noqa: E402  套件共用的空闲端口选择
 
-WORK = tempfile.mkdtemp(prefix="anthropic-http-")
+WORK = temp_dir("anthropic-http-")
 ACCOUNTS = os.path.join(WORK, "accounts")
 os.makedirs(ACCOUNTS, exist_ok=True)
 os.environ["ACCOUNTS_DIR"] = ACCOUNTS
@@ -336,8 +336,12 @@ try:
           msg.get("content") == [{"type": "text", "text": "Hello world"}], msg.get("content"))
     check("stop_reason is end_turn", msg.get("stop_reason") == "end_turn", msg.get("stop_reason"))
     check("usage maps input/output",
-          (msg.get("usage") or {}).get("input_tokens") == 11
+          (msg.get("usage") or {}).get("input_tokens") == 7
           and (msg.get("usage") or {}).get("output_tokens") == 2, msg.get("usage"))
+    check("cache buckets are excluded from input_tokens",
+          (msg.get("usage") or {}).get("cache_read_input_tokens") == 3
+          and (msg.get("usage") or {}).get("cache_creation_input_tokens") == 1,
+          msg.get("usage"))
     sent = (MOCK["requests"][0].get("body") or {}) if MOCK["requests"] else {}
     check("upstream saw the system prompt",
           any(m.get("role") == "system" and "be brief" in str(m.get("content"))
@@ -374,7 +378,7 @@ try:
     final = [e[1] for e in events if e[0] == "message_delta"][0]
     check("final delta carries stop_reason + usage",
           final["delta"]["stop_reason"] == "end_turn"
-          and final["usage"]["input_tokens"] == 11
+          and final["usage"]["input_tokens"] == 7
           and final["usage"]["output_tokens"] == 2, final)
     start = [e[1] for e in events if e[0] == "message_start"][0]
     check("message_start names the model",

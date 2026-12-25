@@ -299,8 +299,8 @@ class ProbeTests(unittest.TestCase):
         cfg["chat_upstream"] = "https://upstream.example.com"
         fake = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 443))]
         with mock.patch.object(A, "get_realm_config", lambda realm: cfg), \
-                mock.patch.object(P.socket, "getaddrinfo", lambda *a, **k: fake), \
-                mock.patch.object(P.socket, "socket") as sock:
+                mock.patch.object(socket, "getaddrinfo", lambda *a, **k: fake), \
+                mock.patch.object(socket, "socket") as sock:
             info = panel.probe_local_network("intl")
         self.assertFalse(info["ok"])
         self.assertIn("非公网地址", info["error"])
@@ -310,7 +310,7 @@ class ProbeTests(unittest.TestCase):
         cfg = dict(A.get_realm_config("intl"))
         cfg["chat_upstream"] = "https://upstream.example.com"
         with mock.patch.object(A, "get_realm_config", lambda realm: cfg), \
-                mock.patch.object(P.socket, "getaddrinfo",
+                mock.patch.object(socket, "getaddrinfo",
                                   side_effect=socket.gaierror(-3, "Temporary failure in name resolution")):
             info = panel.probe_local_network("intl")
         self.assertFalse(info["ok"])

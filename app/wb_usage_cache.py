@@ -38,11 +38,12 @@ _USAGE_CACHE_KIND_NAME = "usage-aggregate-cache-%s.json"
 # 状态结构或折叠口径一变就 +1，旧文件整体作废：键顺序算结构的一部分。v2 写盘
 # 按插入顺序；v3 加按日分桶与日/小时时间序列；v4 一类一份文件（快照/analytics 的
 # 日桶带小时子表、series 带分钟环）；v5 "pricing" 记录折叠行真正用到的价（T15）；
-# v6 每个桶带 credit_missing（上游没报扣费的行数，费用估算据此判「未采集」）。
+# v6 每个桶带 credit_missing（上游没报扣费的行数，费用估算据此判「未采集」）；
+# v7 日/小时分桶开关进入三类状态的指纹与 checkpoint 校验。
 # 形状对不上就整份作废：升级后第一次刷新全量重折一次，之后 checkpoint 照旧；
 # 价表再变只按「用到的价」判废。升级前的单文件是 v3，只读兼容，作为各类还没有
 # 自己文件时的回退来源。
-_USAGE_CACHE_SCHEMA = 6
+_USAGE_CACHE_SCHEMA = 7
 # 升级前唯一布局的版本号：v3 单文件。只出现在只读回退路径上。
 _USAGE_CACHE_LEGACY_SCHEMA = 3
 _USAGE_CACHE_KINDS = ("snapshot", "by_account", "analytics", "series",
@@ -745,6 +746,8 @@ def _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm):
             entry, host._pricing_used_unchanged(entry.get("pricing"), pricing),
             _realm_inputs_key(realm)):
         return False
+    if entry.get("day_buckets") is not host._usage_day_buckets_enabled():
+        return False    # 开关换过，日/小时桶缺了一段，整份重折
     snap = entry.get("snap")
     if not _usage_cache_snapshot_ok(snap):
         return False
@@ -839,6 +842,8 @@ def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
             entry, host._pricing_used_unchanged(entry.get("pricing"), pricing),
             _realm_inputs_key(realm_inputs)):
         return False
+    if entry.get("day_buckets") is not host._usage_day_buckets_enabled():
+        return False    # 同 snapshot：开关换过就整份重折
     maps = entry.get("maps")
     if not _usage_cache_analytics_ok(maps):
         return False
@@ -863,6 +868,7 @@ def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
 
 def _usage_cache_adopt_series(r, state, log_key, realm_inputs):
     """时间序列状态的采用；这一份只有 realm 指纹（折叠不算价）。"""
+    host = _host()
     entry = _usage_cache_take("series", r)
     if entry is None:
         return False
@@ -872,6 +878,8 @@ def _usage_cache_adopt_series(r, state, log_key, realm_inputs):
     realm_key = _realm_inputs_key(realm_inputs)
     if realm_key is None or entry.get("realm_inputs") != realm_key:
         return False
+    if entry.get("day_buckets") is not host._usage_day_buckets_enabled():
+        return False    # 开关换过就整份重折
     days = entry.get("days")
     floor = entry.get("days_floor")
     if not _usage_cache_days_ok(days, floor, _usage_cache_series_bucket_ok):
@@ -973,6 +981,8 @@ def _usage_cache_snapshot_entry(realm, state):
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
             "pricing": host._copy_pricing_record(record), "realm_inputs": realm_key,
+            # 折这份日桶时开关是开的还是关的：加载端据此拒绝口径不一致的旧状态。
+            "day_buckets": state.get("day_buckets"),
             # 深拷贝在锁内做，序列化在锁外做（见 _usage_cache_collect）。
             "snap": host._copy_usage_snapshot(state["snap"]),
             # 按日分桶的窗口半：与 all-time 半同一次扫描、同一条 offset/tail
@@ -1053,6 +1063,7 @@ def _usage_cache_analytics_entry(realm, state):
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
             "pricing": host._copy_pricing_record(record), "realm_inputs": realm_key,
+            "day_buckets": state.get("day_buckets"),
             "maps": host._copy_analytics_all_time(state["maps"]),
             "days": _usage_cache_days_copy(state.get("days"),
                                            host._copy_analytics_window_maps),
@@ -1077,7 +1088,7 @@ def _usage_cache_series_entry(realm, state):
         return None
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
-            "realm_inputs": realm_key,
+            "realm_inputs": realm_key, "day_buckets": state.get("day_buckets"),
             "days": _usage_cache_days_copy(state.get("days"), _copy_series_day),
             "days_floor": state.get("days_floor"),
             "max_at": state.get("max_at") or 0,

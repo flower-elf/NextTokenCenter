@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -315,6 +316,121 @@ class ApiKeySurfaceTests(BoundaryCase):
         # 本套件只是把它固定下来。
         status, _body, _raw = self.dispatch("/v1/models", self.session())
         self.assertEqual(status, 200)
+
+    def test_a_key_with_an_unknown_route_stays_configured_but_cannot_authenticate(self):
+        wb_settings.set_api_keys(self.directory, [
+            {"id": "bad", "name": "bad", "key": "bad-route-key",
+             "route": ["not-a-channel"], "enabled": True},
+            {"id": "k1", "name": "k", "key": KEY, "enabled": True},
+        ])
+        with mock.patch.multiple(proxy, ACCOUNTS_DIR=self.directory, API_KEY=None):
+            self.assertTrue(proxy.auth_required())
+            self.assertIsNone(proxy.identify_key("bad-route-key"))
+            self.assertEqual((proxy.identify_key(KEY) or {}).get("id"), "k1")
+        status, body, _raw = self.dispatch("/v1/models")
+        self.assertEqual(status, 401, body)
+        status, body, _raw = self.dispatch(
+            "/v1/models", {"Authorization": "Bearer bad-route-key"})
+        self.assertEqual(status, 401, body)
+        # 坏条目不影响同一份列表里的正常 Key。
+        status, body, _raw = self.dispatch("/v1/models", self.key_only())
+        self.assertEqual(status, 200)
+        self.assertEqual([m["id"] for m in body["data"]], [MODEL_ID])
+
+    def test_the_settings_view_lists_a_broken_key_without_raising(self):
+        wb_settings.set_api_keys(self.directory, [
+            {"id": "bad", "name": "bad", "key": "bad-route-key",
+             "route": ["not-a-channel"], "enabled": True},
+        ])
+        status, body, _raw = self.dispatch("/settings", self.session())
+        self.assertEqual(status, 200, body)
+        item = body["api_keys"][0]
+        self.assertEqual(item["id"], "bad")
+        self.assertIn("not-a-channel", item["route"])
+
+
+class ProxyClientIpTests(BoundaryCase):
+    """可信反向代理头同时用于 Key 的 IP 白名单与审计字段。"""
+
+    def limits_request(self, headers=None, peer="127.0.0.1", allowlist=None):
+        request = DispatchRequest("/v1/chat/completions", headers=headers or {})
+        request.client_address = (peer, 40000)
+        request.key_entry = {
+            "id": "k1", "name": "k", "enabled": True, "route": [], "models": [],
+            "ip_allowlist": list(allowlist or []),
+            "expires_at": 0, "quota_tokens": 0, "quota_credit": 0,
+        }
+        return request
+
+    def check_limits(self, request):
+        with mock.patch.multiple(proxy, ACCOUNTS_DIR=self.directory, API_KEY=None):
+            return request._key_limits_ok()
+
+    def test_the_key_allowlist_uses_a_trusted_proxy_header(self):
+        request = self.limits_request(
+            {"X-Real-IP": "203.0.113.7"}, allowlist=["203.0.113.7"])
+        self.assertTrue(self.check_limits(request))
+        request = self.limits_request({}, allowlist=["203.0.113.7"])
+        self.assertFalse(self.check_limits(request))
+        self.assertEqual(request.status, 403)
+
+    def test_an_untrusted_peer_cannot_spoof_the_header(self):
+        request = self.limits_request(
+            {"X-Real-IP": "203.0.113.7"}, peer="10.0.0.9",
+            allowlist=["203.0.113.7"])
+        self.assertFalse(self.check_limits(request))
+        request = self.limits_request(
+            {"X-Real-IP": "203.0.113.7"}, peer="10.0.0.9",
+            allowlist=["10.0.0.9"])
+        self.assertTrue(self.check_limits(request))
+
+    def test_the_audit_records_the_forwarded_client(self):
+        request = DispatchRequest(
+            "/v1/models", headers={"X-Real-IP": "203.0.113.7"})
+        with mock.patch.multiple(proxy, ACCOUNTS_DIR=self.directory, API_KEY=None):
+            request._begin_audit("chat")
+        self.assertEqual(request.audit["ip"], "203.0.113.7")
+
+
+class PanelSessionsTests(unittest.TestCase):
+    """过期令牌在后续 create/valid 时被清掉。"""
+
+    def test_create_prunes_expired_tokens(self):
+        sessions = wb_settings.PanelSessions(ttl=0.02)
+        expired = sessions.create()
+        time.sleep(0.03)
+        fresh = sessions.create()
+        self.assertNotIn(expired, sessions._tokens)
+        self.assertIn(fresh, sessions._tokens)
+
+    def test_valid_prunes_every_expired_token(self):
+        sessions = wb_settings.PanelSessions(ttl=0.02)
+        first = sessions.create()
+        second = sessions.create()
+        time.sleep(0.03)
+        self.assertFalse(sessions.valid(first))
+        self.assertEqual(sessions._tokens, {})
+        self.assertFalse(sessions.valid(second))
+
+
+class PanelPasswordTests(BoundaryCase):
+    """改密成功一律吊销全部旧会话，改回默认口令也不例外。"""
+
+    def test_changing_back_to_default_revokes_other_sessions(self):
+        first = proxy.PANEL.create()
+        second = proxy.PANEL.create()
+        body = json.dumps({
+            "current": wb_settings.DEFAULT_PANEL_PASSWORD,
+            "new": wb_settings.DEFAULT_PANEL_PASSWORD,
+        }).encode("utf-8")
+        status, payload, _raw = self.dispatch(
+            "/panel/password",
+            {"X-Panel-Token": first, "Content-Length": str(len(body))},
+            command="POST", body=body)
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(proxy.PANEL.valid(first))
+        self.assertFalse(proxy.PANEL.valid(second))
+        self.assertTrue(proxy.PANEL.valid(payload["token"]))
 
 
 if __name__ == "__main__":

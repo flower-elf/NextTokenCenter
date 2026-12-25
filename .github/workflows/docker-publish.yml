@@ -1,13 +1,13 @@
 name: Publish Docker image
 
 # 构建并推送 GHCR 镜像。触发方式：
-#   - Release 发布时自动构建
 #   - release.yml 流水线调用
 #   - 手动运行并输入已存在的标签
+#
+# 镜像名取 github.repository 的小写形式，即 ghcr.io/<owner>/<repo>，
+# docker-compose.yml 与 quick-deploy.sh 从这里拉取。
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -29,11 +29,11 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.tag || github.event.release.tag_name }}
+        ref: ${{ inputs.tag }}
     - name: Resolve version
       id: version
       env:
-        TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        TAG: ${{ inputs.tag }}
       run: |
         echo "tag=$TAG" >> "$GITHUB_OUTPUT"
         case "$TAG" in
@@ -48,34 +48,11 @@ jobs:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    - name: Log in to Docker Hub
-      env:
-        DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-        DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-      if: env.DOCKERHUB_USER != '' && env.DOCKERHUB_TOKEN != ''
-      uses: docker/login-action@v3
-      with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
-    - name: Determine Docker images
-      id: images
-      env:
-        DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-        DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-      run: |
-        TARGETS="ghcr.io/${{ github.repository }}"
-        if [ -n "$DOCKERHUB_USER" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-          TARGETS="$TARGETS
-        ${{ github.repository }}"
-        fi
-        echo "list<<EOF" >> $GITHUB_OUTPUT
-        echo "$TARGETS" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
     - name: Extract Docker metadata
       uses: docker/metadata-action@v5
       id: meta
       with:
-        images: ${{ steps.images.outputs.list }}
+        images: ghcr.io/${{ github.repository }}
         tags: |
           type=semver,pattern={{version}},value=${{ steps.version.outputs.tag }}
           type=raw,value=latest,enable=${{ steps.version.outputs.prerelease == 'false' }}

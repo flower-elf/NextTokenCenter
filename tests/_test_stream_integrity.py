@@ -7,14 +7,14 @@ import http.client
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
 
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-stream-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-stream-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -463,6 +463,78 @@ class AggregateStreamTests(unittest.TestCase):
         call = out["choices"][0]["message"]["tool_calls"][0]
         self.assertEqual(call["function"]["name"], "lookup")
         self.assertEqual(json.loads(call["function"]["arguments"]), {"q": "x"})
+
+
+def legacy_call_chunks():
+    return [
+        {"choices": [{"delta": {"function_call": {"name": "lookup", "arguments": ""}}}]},
+        {"choices": [{"delta": {"function_call": {"arguments": "{\"q\":"}}}]},
+        {"choices": [{"delta": {"function_call": {"arguments": "\"x\"}"}}}]},
+        {"choices": [{"delta": {}, "finish_reason": "function_call"}]},
+    ]
+
+
+class LegacyFunctionCallStreamTests(unittest.TestCase):
+    """旧式 function_call 增量也要产生真实的工具调用，不能只剩 stop_reason。"""
+
+    def test_the_anthropic_stream_opens_a_tool_use(self):
+        upstream = FakeUpstream(data_lines(*legacy_call_chunks()) + [b"data: [DONE]\n"])
+        handler, _usage, errors = run("_messages_stream_response", upstream, MODEL, None,
+                                      FakeAccount(), time.time(), base_body=CHAT_REQ)
+        events = handler.events()
+        starts = [json.loads(payload) for event, payload in events
+                  if event == "content_block_start"]
+        blocks = [start["content_block"] for start in starts
+                  if start["content_block"]["type"] == "tool_use"]
+        self.assertEqual(len(blocks), 1, blocks)
+        self.assertEqual(blocks[0]["name"], "lookup")
+        self.assertTrue(blocks[0]["id"])
+        partial = "".join(
+            json.loads(payload)["delta"]["partial_json"]
+            for event, payload in events
+            if event == "content_block_delta"
+            and json.loads(payload)["delta"]["type"] == "input_json_delta")
+        self.assertEqual(partial, '{"q":"x"}')
+        final = [json.loads(payload) for event, payload in events
+                 if event == "message_delta"][0]
+        self.assertEqual(final["delta"]["stop_reason"], "tool_use")
+        self.assertFalse(errors)
+
+    def test_the_responses_stream_emits_a_function_call_item(self):
+        upstream = FakeUpstream(data_lines(*legacy_call_chunks()) + [b"data: [DONE]\n"])
+        handler, _usage, errors = run("_responses_stream_response", upstream, MODEL, set(),
+                                      {}, None, FakeAccount(), time.time(),
+                                      lease=proxy.SlotLease())
+        events = handler.events()
+        added = [json.loads(payload) for event, payload in events
+                 if event == "response.output_item.added"]
+        calls = [item["item"] for item in added
+                 if item["item"].get("type") == "function_call"]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0]["name"], "lookup")
+        deltas = [json.loads(payload)["delta"] for event, payload in events
+                  if event == "response.function_call_arguments.delta"]
+        self.assertEqual("".join(deltas), '{"q":"x"}')
+        final = [json.loads(payload) for event, payload in events
+                 if event == "response.completed"][0]["response"]
+        items = [item for item in final["output"] if item.get("type") == "function_call"]
+        self.assertEqual(items[0]["arguments"], '{"q":"x"}')
+        self.assertFalse(errors)
+
+    def test_an_empty_placeholder_opens_nothing(self):
+        chunks = [
+            {"choices": [{"delta": {"content": "hello"}}]},
+            {"choices": [{"delta": {"function_call": {"name": "", "arguments": ""}}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ]
+        upstream = FakeUpstream(data_lines(*chunks) + [b"data: [DONE]\n"])
+        handler, _usage, errors = run("_messages_stream_response", upstream, MODEL, None,
+                                      FakeAccount(), time.time(), base_body=CHAT_REQ)
+        blocks = [json.loads(payload)["content_block"]
+                  for event, payload in handler.events()
+                  if event == "content_block_start"]
+        self.assertEqual([b["type"] for b in blocks], ["text"], blocks)
+        self.assertFalse(errors)
 
 
 class ErrorFrameShapeTests(unittest.TestCase):

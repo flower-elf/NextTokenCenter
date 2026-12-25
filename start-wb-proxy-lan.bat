@@ -22,6 +22,18 @@ set "KEY=%~2"
 set "HERE=%~dp0"
 set "SCRIPT=%HERE%app\wb_proxy.py"
 
+rem Port must be all digits, mirroring the .sh launcher: python only fails
+rem after it has parsed its arguments, this check can still explain why.
+rem The x prefix keeps the value non-empty while the digits are stripped,
+rem so an ampersand in PORT never reaches the command parser. Delayed
+rem expansion stays local: paths with ! elsewhere are not affected.
+setlocal EnableDelayedExpansion
+set "PORTLEFT=x%PORT%"
+for %%a in (0 1 2 3 4 5 6 7 8 9) do set "PORTLEFT=!PORTLEFT:%%a=!"
+set "PORTLEFT=%PORTLEFT:~1%"
+if defined PORTLEFT goto bad_port
+endlocal
+
 if not exist "%SCRIPT%" goto no_script
 
 set "PYEXE="
@@ -58,6 +70,13 @@ echo.
 pause
 exit /b 1
 
+:bad_port
+echo [ERROR] invalid port. Use digits only.
+echo         usage: start-wb-proxy-lan.bat [port] [api-key]
+echo.
+pause
+exit /b 1
+
 :no_script
 echo [ERROR] app\wb_proxy.py not found.
 echo         expected: %SCRIPT%
@@ -82,11 +101,11 @@ echo.
 rem Pass --api-key only when the user supplied one; otherwise the gateway
 rem mints a random key on first run and prints it below.
 if "%KEY%"=="" goto run_nokey
-"%PYEXE%" "%SCRIPT%" --port %PORT% --lan --api-key %KEY%
+"%PYEXE%" "%SCRIPT%" --port "%PORT%" --lan --api-key "%KEY%"
 goto after_run
 
 :run_nokey
-"%PYEXE%" "%SCRIPT%" --port %PORT% --lan
+"%PYEXE%" "%SCRIPT%" --port "%PORT%" --lan
 
 :after_run
 echo.

@@ -6,7 +6,7 @@ X-Forwarded-For 时，只有可信对端才读取这些头；否则所有经代�
 
 套件钉两件事：
 
-  1. 键的判定（login_rate_limit_key）：仅当对端可信（回环地址，或显式列进
+  1. 键的判定（client_ip）：仅当对端可信（回环地址，或显式列进
      WB_TRUSTED_PROXIES 的代理）才读代理头，X-Real-IP 优先、X-Forwarded-For
      取链上第一个；其余对端一律退回 socket 对端地址，且任何多值/带端口/
      非法/超长的头都必须安静地退避，不能抛异常。
@@ -52,7 +52,7 @@ class RateLimitKeyTests(unittest.TestCase):
 
     def test_loopback_peer_uses_x_real_ip(self):
         self.assertEqual(
-            panel.login_rate_limit_key("127.0.0.1", {"X-Real-IP": "203.0.113.7"}),
+            panel.client_ip("127.0.0.1", {"X-Real-IP": "203.0.113.7"}),
             "203.0.113.7")
 
     def test_ipv6_loopback_and_mapped_forms_are_trusted(self):
@@ -61,13 +61,13 @@ class RateLimitKeyTests(unittest.TestCase):
         for peer in ("::1", "::ffff:127.0.0.1"):
             with self.subTest(peer=peer):
                 self.assertEqual(
-                    panel.login_rate_limit_key(peer, {"X-Real-IP": "203.0.113.8"}),
+                    panel.client_ip(peer, {"X-Real-IP": "203.0.113.8"}),
                     "203.0.113.8")
 
     def test_x_real_ip_wins_over_forwarded_for(self):
         headers = {"X-Real-IP": "203.0.113.7",
                    "X-Forwarded-For": "198.51.100.9, 10.0.0.1"}
-        self.assertEqual(panel.login_rate_limit_key("127.0.0.1", headers),
+        self.assertEqual(panel.client_ip("127.0.0.1", headers),
                          "203.0.113.7")
 
     def test_host_port_forms_are_accepted(self):
@@ -81,7 +81,7 @@ class RateLimitKeyTests(unittest.TestCase):
         for header, raw, want in cases:
             with self.subTest(header=header, raw=raw):
                 self.assertEqual(
-                    panel.login_rate_limit_key("127.0.0.1", {header: raw}), want)
+                    panel.client_ip("127.0.0.1", {header: raw}), want)
 
     def test_malformed_headers_fall_back_without_raising(self):
         # 多值/非法/超长/半截方括号/非数字端口：X-Real-IP 不可用就退回对端。
@@ -92,32 +92,32 @@ class RateLimitKeyTests(unittest.TestCase):
         for raw in unusable:
             with self.subTest(raw=raw[:30]):
                 self.assertEqual(
-                    panel.login_rate_limit_key("127.0.0.1", {"X-Real-IP": raw}),
+                    panel.client_ip("127.0.0.1", {"X-Real-IP": raw}),
                     "127.0.0.1")
         # X-Forwarded-For 整条链都是垃圾：同样退回对端。
         self.assertEqual(
-            panel.login_rate_limit_key(
+            panel.client_ip(
                 "127.0.0.1", {"X-Forwarded-For": "garbage, also-garbage"}),
             "127.0.0.1")
 
     def test_malformed_x_real_ip_falls_through_to_the_chain(self):
         headers = {"X-Real-IP": "1.2.3.4,5.6.7.8",
                    "X-Forwarded-For": "198.51.100.9"}
-        self.assertEqual(panel.login_rate_limit_key("127.0.0.1", headers),
+        self.assertEqual(panel.client_ip("127.0.0.1", headers),
                          "198.51.100.9")
 
     def test_configured_trusted_proxy_is_believed(self):
         with mock.patch.object(panel, "TRUSTED_PROXIES",
                                panel.parse_trusted_proxies("10.0.0.1, fd00::/8")):
             self.assertEqual(
-                panel.login_rate_limit_key("10.0.0.1", {"X-Real-IP": "203.0.113.7"}),
+                panel.client_ip("10.0.0.1", {"X-Real-IP": "203.0.113.7"}),
                 "203.0.113.7")
             self.assertEqual(
-                panel.login_rate_limit_key("fd00::9", {"X-Real-IP": "203.0.113.8"}),
+                panel.client_ip("fd00::9", {"X-Real-IP": "203.0.113.8"}),
                 "203.0.113.8")
             # 不在名单里的对端仍然不认头。
             self.assertEqual(
-                panel.login_rate_limit_key("10.0.0.2", {"X-Real-IP": "203.0.113.9"}),
+                panel.client_ip("10.0.0.2", {"X-Real-IP": "203.0.113.9"}),
                 "10.0.0.2")
 
     def test_parse_trusted_proxies_drops_junk(self):

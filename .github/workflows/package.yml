@@ -1,13 +1,10 @@
 name: package
 
 # 绿色包：内置 Windows Python 运行时的整包 zip。触发方式：
-#   - Release 发布时自动构建并附加到 Release 资源
 #   - release.yml 流水线调用
-#   - 手动运行（该标签已有 Release 时附加为资源，否则只上传为 Actions 运行产物）
+#   - 手动运行（该标签已有 Release 时附加 zip 与 checksums.txt，否则只上传为 Actions 运行产物）
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -28,7 +25,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.tag || github.event.release.tag_name }}
+        ref: ${{ inputs.tag }}
         fetch-depth: 0
     - uses: actions/setup-python@v5
       with:
@@ -37,7 +34,7 @@ jobs:
       id: version
       shell: bash
       env:
-        TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        TAG: ${{ inputs.tag }}
       run: echo "value=${TAG#v}" >> "$GITHUB_OUTPUT"
     - name: Fetch pinned runtime
       run: python release/portable_runtime.py download --out "${{ runner.temp }}/runtime.tar.gz"
@@ -52,24 +49,29 @@ jobs:
     - name: Build portable package
       shell: bash
       env:
-        TAG: ${{ inputs.tag || github.event.release.tag_name }}
         VERSION: ${{ steps.version.outputs.value }}
+        TAG: ${{ inputs.tag }}
       run: |
         python release/release_tools.py portable \
           --version "$VERSION" --tag "$TAG" --runtime python \
           --out "dist/next-token-center-v$VERSION.zip"
+    - name: Write checksums
+      shell: bash
+      run: python release/release_tools.py checksums --out dist/checksums.txt dist/*.zip
     - uses: actions/upload-artifact@v4
       with:
         name: next-token-center-v${{ steps.version.outputs.value }}
-        path: dist/*.zip
+        path: |
+          dist/*.zip
+          dist/checksums.txt
     - name: Attach to release
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        TAG: ${{ inputs.tag }}
       run: |
         if gh release view "$TAG" >/dev/null 2>&1; then
-          gh release upload "$TAG" dist/*.zip --clobber
+          gh release upload "$TAG" dist/*.zip dist/checksums.txt --clobber
         else
           echo "Release $TAG 不存在，只保留 Actions 运行产物"
         fi

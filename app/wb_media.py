@@ -702,7 +702,7 @@ def build_video_body(model_id, request, params):
         "seconds": params.get("seconds"),
         "negative_prompt": request.get("negative_prompt") or "",
         # 水印固定关闭：上游 `CreateVideoRequest.watermark=false` 产出画面
-        # 左上角没有"AI生成"字样（实测，见 docs/MEDIA-IMPL.md）。
+        # 左上角没有"AI生成"字样（实测）。
         # **不对外暴露这个开关**——它是网关的统一口径，不由调用方决定。
         "watermark": False,
     }
@@ -713,7 +713,7 @@ def build_video_body(model_id, request, params):
     if last_image is not None:
         body["last_image_url"] = last_image
     # 参考素材：上游形状是对象数组（`[]*v2.ReferenceImages`），不是字符串数组。
-    # 字段名与内层键都是实测出来的，见 docs/MEDIA-IMPL.md §16。
+    # 字段名与内层键来自实测的上游契约。
     references = read_reference_materials(request, params.get("generation") or {})
     for upstream_key, items in (references or {}).items():
         inner = {k: uk for k, _, _, uk, _ in REFERENCE_KINDS}[upstream_key]
@@ -1124,11 +1124,12 @@ def error_code_for(status):
     return None
 
 
-def public_task(task, content_url=None):
+def public_task(task, content_urls=None):
     """内部任务行 → OpenAI Video API 的形状。
 
-    `content_url` 由服务层传入**已签名**的下载地址：签名要留在服务端（进程内 secret），
-    前端与客户端都不该参与计算。不传就只回 `videos` 原始字段（轮询期间还没有产物）。
+    `content_urls` 由服务层传入**已签名**的完整下载地址，按视频顺序排列：签名要留在
+    服务端（进程内 secret），前端与客户端都不该参与计算。`url` 始终是第一条，
+    多视频时另给 `urls`。不传就只回 `videos` 原始字段（轮询期间还没有产物）。
     """
     task = task or {}
     out = {
@@ -1149,8 +1150,11 @@ def public_task(task, content_url=None):
     code = error_code_for(task.get("status"))
     if code is not None:
         out["error"] = {"code": code, "message": task.get("error") or ""}
-    if content_url is not None:
-        out["url"] = content_url
+    urls = [str(url) for url in (content_urls or ())]
+    if urls:
+        out["url"] = urls[0]
+        if len(urls) > 1:
+            out["urls"] = urls
     elif task.get("videos"):
         out["videos"] = list(task.get("videos"))
     return out

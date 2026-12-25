@@ -46,6 +46,7 @@ os.environ.setdefault("USERPROFILE", _WORK)
 
 
 import wb_startup as B
+import wb_http as H
 import wb_proxy as P  # noqa: E402  上面已设置 sys.path 与环境
 
 
@@ -280,6 +281,40 @@ class PayloadCapTests(unittest.TestCase):
             cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertEqual(done.stdout.strip(), str(32 * 1024 * 1024))
+
+
+class LogRedactionTests(unittest.TestCase):
+    """请求行里的凭据不能原样进入日志。"""
+
+    def logged(self, path):
+        handler = P.Handler.__new__(P.Handler)
+        handler.command = "GET"
+        handler.path = path
+        seen = []
+        with mock.patch.object(P, "log", seen.append):
+            handler.log_message('"%s HTTP/1.1" %s %s', path, 200, "-")
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def test_query_credentials_are_masked(self):
+        message = self.logged("/?pwd=SECRETPWD123&key=SECRETKEY456&x=1")
+        self.assertNotIn("SECRETPWD123", message)
+        self.assertNotIn("SECRETKEY456", message)
+        self.assertIn("pwd=***", message)
+        self.assertIn("key=***", message)
+        self.assertIn("x=1", message)
+
+    def test_all_sensitive_names_and_case_variants_are_masked(self):
+        message = self.logged(
+            "/?API_KEY=one&api-key=two&token=three&password=four&access_token=five")
+        for secret in ("one", "two", "three", "four", "five"):
+            self.assertNotIn("=%s" % secret, message)
+        self.assertEqual(message.count("***"), 5)
+
+    def test_non_query_text_is_left_alone(self):
+        self.assertEqual(
+            H.redact_query_secrets("GET /v1/models?limit=5 HTTP/1.1"),
+            "GET /v1/models?limit=5 HTTP/1.1")
 
 
 def _cleanup():

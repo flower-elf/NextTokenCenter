@@ -5,7 +5,6 @@
 `_gw()` 读活值，测试替换网关属性后立即生效。
 """
 
-import bisect
 import hashlib
 import heapq
 import json
@@ -108,6 +107,23 @@ def _empty_stats():
 # 进程启动时刻。快照的 "started" 与 "since" 从这里取，_usage_snapshot_uncached
 # 是唯一读者；requests、ttft、by_model 等累计字段没有读者，请求路径不维护。
 _usage = {"started": time.time()}
+
+# 模型名要当字典键、写进策略表、进面板列：非字符串按 unknown 记，超长截断。
+# 写入与读取共用同一套归一，历史日志里的坏行不会中断折叠。
+_MODEL_LABEL_MAX = 200
+
+def model_label(model):
+    """日志里的模型名：非字符串记作 unknown，超长截断。"""
+    if not isinstance(model, str):
+        return "unknown"
+    return model[:_MODEL_LABEL_MAX]
+
+def normalize_row_model(row):
+    """就地归一一行日志的 model 字段，返回该行。"""
+    if isinstance(row, dict):
+        row["model"] = model_label(row.get("model"))
+    return row
+
 def normalize_usage_cache_aliases(usage):
     """把最可信的缓存命中值写入所有别名。
 
@@ -222,10 +238,14 @@ def _local_hour_start(ts):
     lt = time.localtime(ts)
     return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, 0, 0, 0, 0, -1))
 
+# 面板能选到的时间上界：公元 3000 年。更远的值连 time.localtime 都会
+# 越界抛错，属于手写 URL 的垃圾输入，按无效边界处理。
+_EPOCH_MAX = 32503680000
+
 def _epoch_or_none(value):
     """面板传入的 epoch 秒；无法信任时返回 None。
 
-    负数或无法解析的边界直接丢弃，不做截断。面板发送前会拒绝这些值，
+    负数、无法解析或明显越界的边界直接丢弃，不做截断。面板发送前会拒绝这些值，
     出现在这里说明是手写 URL；该侧不设边界比按 1970 年切日志更符合预期。
     """
     if value in (None, "", False):
@@ -234,7 +254,20 @@ def _epoch_or_none(value):
         seconds = float(value)
     except (TypeError, ValueError):
         return None
-    return seconds if seconds >= 0 else None
+    return seconds if 0 <= seconds <= _EPOCH_MAX else None
+
+def epoch_bound(value, name):
+    """严格的 epoch 边界：缺省返回 None，非法或明显越界抛 ValueError。
+
+    趋势接口把客户端输入当参数校验，写在 URL 里的 6e18 直接回 400；
+    range_window 那条路仍按“无效就丢弃”处理，供读接口退回无边界扫描。
+    """
+    if value in (None, ""):
+        return None
+    seconds = _epoch_or_none(value)
+    if seconds is None:
+        raise ValueError("%s is not a valid epoch second" % name)
+    return seconds
 
 def range_window(value, since=None, until=None):
     """把看板的 range 选择器解析为 since 与 until 两个边界。
@@ -378,6 +411,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
     """
     fields = _extract_usage(usage) or {}
     usage_missing = not fields
+    model = model_label(model)
     row = {
         "at": time.time(),
         "iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -409,6 +443,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
     _note_session_usage(audit, account, model, requested_model, fields)
     row.update(audit_columns(audit))
     _apply_route_columns(row, audit)
+    row["model"] = model_label(row["model"])
     if not row["key_id"]:
         row["key_id"] = row["key"]
     row["status"] = int((audit or {}).get("status") or 200)
@@ -652,6 +687,7 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
     key 与 record_usage 相同，是被拒绝的请求唯一能归属到 Key 的途径。
     """
     fields = _extract_usage(usage) or {}
+    model = model_label(model)
     row = {
         "at": time.time(),
         "iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -681,6 +717,7 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
     _note_session_usage(audit, account, model, None, fields)
     row.update(audit_columns(audit))
     _apply_route_columns(row, audit)
+    row["model"] = model_label(row["model"])
     if not row["key_id"]:
         row["key_id"] = row["key"]
     _persist_usage(row, "error persist failed")
@@ -725,6 +762,17 @@ _snap_lock = threading.Lock()
 # 面板每 5 秒轮询一次。TTL 短于轮询间隔会让一半的轮询都做全量扫描；15 秒
 # 意味着三次轮询最多重建一次，数字最多滞后这么久。
 _STATS_TTL = float(os.environ.get("WB_STATS_TTL", 15))
+
+# 读接口的缓存键里带着客户端传入的 since/until，同一个面板会话能造出任意多个
+# 条目。上限按面板常看的窗口数留余量，超限按写入顺序淘汰最旧的一条；条目被
+# 淘汰后 ETag 查找拿不到那个键，回 None，调用方走普通 200。
+_STATS_CACHE_MAX = 32
+
+def _stats_cache_store(cache, key, value):
+    """写进有界缓存；超限时丢掉最早写入的一条。调用方必须已持有对应锁。"""
+    cache[key] = value
+    while len(cache) > _STATS_CACHE_MAX:
+        cache.pop(next(iter(cache)), None)
 
 # ---------------------------------------------------------------------------
 # 每日用量计数。
@@ -1216,7 +1264,7 @@ def usage_snapshot(realm=None, ttl=None, range=None, since=None, until=None):
         if hit is not None and (now - hit[0]) < ttl:
             return hit[1]
         data = _usage_snapshot_uncached(r, since=lo, until=hi)
-        _snap_cache[key] = (time.time(), data)
+        _stats_cache_store(_snap_cache, key, (time.time(), data))
     return data
 
 def usage_snapshot_etag(realm=None, range=None, since=None, until=None):
@@ -1256,7 +1304,7 @@ def _fold_cost(bucket, cost, model):
         bucket["cost_cny"] = (bucket.get("cost_cny") or 0.0) + cost["cny"]
     elif not cost.get("disabled"):
         missing = bucket.setdefault("cost_missing", {})
-        mid = model or "unknown"
+        mid = model if isinstance(model, str) and model else "unknown"
         missing[mid] = missing.get(mid, 0) + 1
 
 # wb_pricing 在价格文件缺失时返回的对象。没有这些常量，每次调用都拿到新的
@@ -1705,6 +1753,12 @@ def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=
                 except Exception:
                     offset = end
                     continue
+                if not isinstance(row, dict):
+                    # 非对象行不是用量记录，折叠只接受对象；跳过它，
+                    # 别让一行手改内容把偏移永久固定在这里。
+                    offset = end
+                    continue
+                normalize_row_model(row)
                 try:
                     fold(row)
                 except Exception as exc:
@@ -1988,10 +2042,15 @@ def _usage_snap_state_advance(r, pricing_on):
                                         "pricing": None, "realm": None,
                                         "tail": b"", "days": {}, "days_floor": None,
                                         "hours_floor_at": None,
-                                        "hits": [], "hits_overflow": False}
+                                        "hits": [], "hits_overflow": False,
+                                        "day_buckets": None}
     pricing = _pricing_inputs(pricing_on)
     realm = _realm_inputs()
     log_key = _usage_log_key()
+    # 日/小时分桶开关决定折叠有没有维护窗口半：关着的时候日桶不折，窗口
+    # 查询改走逐行扫描；再打开时旧状态里的日桶缺了关闭期间的洞，必须整份重折。
+    # 开关也写进 checkpoint，重启后同样按它校验。
+    day_buckets = _usage_day_buckets_enabled()
     # 重折时状态指纹从这份空记录重新长起；总开关关着 / 价表读不出来时
     # 记 None（折叠没读任何价，判定侧只认「记录也是 None」这一种一致）。
     fresh = _pricing_record_new() if (pricing is not None
@@ -2004,11 +2063,13 @@ def _usage_snap_state_advance(r, pricing_on):
                           "hits": [], "hits_overflow": False, "pricing": fresh})
     elif (not _pricing_used_unchanged(state["pricing"], pricing)
             or state["realm"] != realm
+            or state.get("day_buckets") != day_buckets
             or not _log_resume_ok(state, log_key)):
         state.update({"snap": _empty_stats(), "offset": 0, "tail": b"",
                       "days": {}, "days_floor": None, "hours_floor_at": None,
                       "hits": [], "hits_overflow": False, "pricing": fresh})
-    state.update({"realm": realm, "key": log_key})
+    state.update({"realm": realm, "key": log_key,
+                  "day_buckets": day_buckets})
     return pricing
 
 def _usage_snap_state_cold(r, pricing_on):
@@ -2034,7 +2095,8 @@ def _usage_snap_state_ready(r, pricing_on):
     pricing = _usage_snap_state_advance(r, pricing_on)
     state = _usage_snap_state[r]
     priced = state["pricing"]
-    day_buckets = _usage_day_buckets_enabled()
+    # 与判废用的是同一次读取：折叠维护哪一层必须跟指纹记录的一致。
+    day_buckets = state.get("day_buckets")
 
     def fold(row):
         # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那个小时的小时桶。
@@ -2399,7 +2461,7 @@ def usage_timeseries(realm=None, range=None, since=None, until=None,
         if hit is not None and (now - hit[0]) < ttl:
             return hit[1]
         data = _usage_timeseries_uncached(r, lo, hi, step)
-        _series_cache[key] = (time.time(), data)
+        _stats_cache_store(_series_cache, key, (time.time(), data))
     return data
 
 def usage_timeseries_etag(realm=None, range=None, since=None, until=None,
@@ -2510,6 +2572,9 @@ def _usage_timeseries_scan(realm, lo, hi, step):
                     row = json.loads(line)
                 except Exception:
                     continue
+                if not isinstance(row, dict):
+                    continue
+                normalize_row_model(row)
                 if realm and not row_matches_realm(row, realm):
                     continue
                 at = row.get("at") or 0
@@ -2811,13 +2876,23 @@ GRANT_STATUS_USED_UP = "used_up"
 GRANT_STATUS_EXPIRED = "expired"
 
 def _parse_stamp_epoch(text):
-    """'2026-10-10 00:42:45' -> epoch；认不出来返回 None。"""
+    """本机生成的 '2026-10-10 00:42:45' -> epoch；认不出来返回 None。"""
     if not text:
         return None
     try:
         return time.mktime(time.strptime(str(text)[:19], "%Y-%m-%d %H:%M:%S"))
     except Exception:
         return None
+
+def _parse_package_stamp(text):
+    """上游套餐时间文本（expire_time / cycle_end_time）-> epoch。
+
+    这些文本是 UTC+8 墙钟，交给 wb_accounts.parse_package_time；按本机时区
+    解析会在非 +08 主机上整体错开数小时。
+    """
+    if not text:
+        return None
+    return wb_accounts.parse_package_time(str(text).replace("T", " ")[:19])
 
 def _grant_status(pkg, now):
     """一个积分包现在的状态；判定顺序是「过期 > 用完 > 在扣减 > 可用」。"""
@@ -2826,7 +2901,7 @@ def _grant_status(pkg, now):
     except (TypeError, ValueError):
         remain = 0.0
     expired = bool(pkg.get("is_expired"))
-    expire_at = _parse_stamp_epoch(pkg.get("expire_time"))
+    expire_at = _parse_package_stamp(pkg.get("expire_time"))
     if expire_at is not None and expire_at <= now:
         expired = True
     if expired:
@@ -2916,7 +2991,7 @@ def credit_grants(now=None):
                 "unit": str(pkg.get("unit") or "credit"),
                 "create_at": create_at,
                 "create_iso": str(pkg.get("create_time") or ""),
-                "expire_at": _parse_stamp_epoch(expire_iso),
+                "expire_at": _parse_package_stamp(expire_iso),
                 "expire_iso": str(expire_iso),
                 "no_expiry": bool(pkg.get("no_expiry")),
                 "days_left": pkg.get("days_left"),
@@ -3078,7 +3153,8 @@ def compute_usage_analytics(ttl=None, realm=None, range=None, since=None, until=
         if entry is not None and (now - entry["at"]) < ttl:
             return entry["data"]
         data = _compute_usage_analytics_uncached(realm=realm_scope(realm), since=lo, until=hi)
-        _analytics_cache[cache_key] = {"at": time.time(), "data": data}
+        _stats_cache_store(_analytics_cache, cache_key,
+                           {"at": time.time(), "data": data})
     return data
 
 def usage_analytics_etag(realm=None, range=None, since=None, until=None):
@@ -3318,10 +3394,13 @@ def _analytics_state_advance(realm, pricing_on=None):
                                            "tail": b"", "days": {},
                                            "days_floor": None, "max_at": 0,
                                            "hours_keep": True,
-                                           "hits": [], "hits_overflow": False}
+                                           "hits": [], "hits_overflow": False,
+                                           "day_buckets": None}
     pricing = _pricing_inputs(pricing_on)
     realm_inputs = _realm_inputs()
     log_key = _usage_log_key()
+    # 开关变化时窗口半的日/小时桶不再完整，整份重折；checkpoint 同样校验。
+    day_buckets = _usage_day_buckets_enabled()
     fresh = _pricing_record_new() if (pricing is not None
                                       and pricing[0]) else None
     if state["key"] is None:
@@ -3332,11 +3411,13 @@ def _analytics_state_advance(realm, pricing_on=None):
                           "hits": [], "hits_overflow": False, "pricing": fresh})
     elif (not _pricing_used_unchanged(state["pricing"], pricing)
             or state["realm"] != realm_inputs
+            or state.get("day_buckets") != day_buckets
             or not _log_resume_ok(state, log_key)):
         state.update({"maps": _new_analytics_maps(), "offset": 0, "tail": b"",
                       "days": {}, "days_floor": None, "max_at": 0,
                       "hits": [], "hits_overflow": False, "pricing": fresh})
-    state.update({"realm": realm_inputs, "key": log_key})
+    state.update({"realm": realm_inputs, "key": log_key,
+                  "day_buckets": day_buckets})
     return pricing
 
 def _analytics_state_cold(realm, pricing_on=None):
@@ -3360,7 +3441,7 @@ def _analytics_state_ready(realm, pricing_on=None):
     pricing = _analytics_state_advance(realm, pricing_on)
     state = _analytics_state[realm]
     priced = state["pricing"]
-    day_buckets = _usage_day_buckets_enabled()
+    day_buckets = state.get("day_buckets")
 
     def fold(row):
         # 一行折三处：all-time 半、它所属那天的窗口半，以及那天里它所属
@@ -4536,9 +4617,11 @@ def _usage_series_state_ready(r):
             "days": {}, "days_floor": None, "max_at": 0, "credits": [],
             "minutes": {}, "minutes_from": None,
             "hits": [], "hits_overflow": False,
-            "offset": 0, "key": None, "realm": None, "tail": b""}
+            "offset": 0, "key": None, "realm": None, "tail": b"",
+            "day_buckets": None}
     realm = _realm_inputs()
     log_key = _usage_log_key()
+    day_buckets = _usage_day_buckets_enabled()
     if state["key"] is None:
         # 全新状态，进程刚起来：先问 checkpoint，问不到才从零折起。
         if not _usage_cache_adopt_series(r, state, log_key, realm):
@@ -4546,13 +4629,15 @@ def _usage_series_state_ready(r):
                           "credits": [], "minutes": {}, "minutes_from": None,
                           "hits": [], "hits_overflow": False,
                           "offset": 0, "tail": b""})
-    elif state["realm"] != realm or not _log_resume_ok(state, log_key):
+    elif (state["realm"] != realm
+            or state.get("day_buckets") != day_buckets
+            or not _log_resume_ok(state, log_key)):
         state.update({"days": {}, "days_floor": None, "max_at": 0,
                       "credits": [], "minutes": {}, "minutes_from": None,
                       "hits": [], "hits_overflow": False,
                       "offset": 0, "tail": b""})
-    state.update({"realm": realm, "key": log_key})
-    day_buckets = _usage_day_buckets_enabled()
+    state.update({"realm": realm, "key": log_key,
+                  "day_buckets": day_buckets})
     offset, error = _scan_usage_from(
         state["offset"], lambda row: _fold_usage_series(row, r, state,
                                                         day_buckets))

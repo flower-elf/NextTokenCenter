@@ -1,4 +1,4 @@
-"""测发布工程契约（M6 F1-F3）：workflows、Dockerfile、compose 文件保持发布纪律，覆盖 checksums.txt 资产、tag 与源码版本一致、healthcheck、PUID/PGID，并清除冲突标记残留。
+"""测发布工程契约（M6 F1-F3）：workflows、Dockerfile、compose 文件保持发布纪律，覆盖 checksums.txt 资产、镜像名一致、tag 与源码版本一致、基础镜像摘要、healthcheck、PUID/PGID，并清除冲突标记残留。
 
 运行：python _test_release_engineering.py
 """
@@ -38,13 +38,34 @@ class WorkflowTests(unittest.TestCase):
         # 否则 CI 通过也没有意义。
         self.assertIn("VERSION", text)
 
-    def test_release_checksums_workflow_hashes_every_asset(self):
-        text = read(".github", "workflows", "release-checksums.yml")
-        self.assertIn("types: [published]", text)
-        self.assertIn("gh release download", text)
-        self.assertIn("sha256sum *", text)
-        self.assertIn("gh release upload", text)
-        self.assertIn("checksums.txt", text)
+    def test_the_release_pipeline_really_writes_checksums(self):
+        """checksums.txt 由发版流水线生成：断言执行的命令，不认文件里出现过这个字符串。"""
+        text = read(".github", "workflows", "package.yml")
+        runs = [line.strip() for line in text.splitlines()
+                if "release/release_tools.py checksums" in line]
+        self.assertEqual(runs, [
+            "run: python release/release_tools.py checksums "
+            "--out dist/checksums.txt dist/*.zip"])
+        self.assertIn(
+            'gh release upload "$TAG" dist/*.zip dist/checksums.txt --clobber', text)
+
+    def test_no_workflow_waits_for_release_events(self):
+        """仓库令牌创建的 Release 不会触发其他工作流，release 触发器永远不会执行。"""
+        folder = os.path.join(ROOT, ".github", "workflows")
+        names = sorted(n for n in os.listdir(folder) if n.endswith((".yml", ".yaml")))
+        self.assertTrue(names)
+        for name in names:
+            self.assertNotIn("types: [published]",
+                             read(".github", "workflows", name), name)
+
+
+def repository_slug():
+    """发布流水线与部署文件共用的仓库 slug，取自 README 的 Release 链接。"""
+    slugs = set(re.findall(
+        r"https://github\.com/([\w.-]+/[\w.-]+)/releases", read("README.md")))
+    if len(slugs) != 1:
+        raise AssertionError("README 里的 Release 链接不是唯一仓库：%r" % sorted(slugs))
+    return slugs.pop()
 
 
 class DockerTests(unittest.TestCase):
@@ -57,6 +78,28 @@ class DockerTests(unittest.TestCase):
         text = read("docker-compose.yml")
         self.assertIn("${PUID:-", text)
         self.assertIn("${PGID:-", text)
+
+    def test_compose_pulls_the_image_the_pipeline_publishes(self):
+        # CI 推 ghcr.io/<仓库 slug 小写>；compose 拉别的名字会静默停在旧镜像上。
+        image = "ghcr.io/" + repository_slug().lower()
+        compose = read("docker-compose.yml")
+        self.assertEqual(re.findall(r"^\s+image:\s*(\S+)", compose, re.M),
+                         [image + ":latest"])
+        publish = read(".github", "workflows", "docker-publish.yml")
+        self.assertIn("images: ghcr.io/${{ github.repository }}", publish)
+        self.assertNotIn("DOCKERHUB", publish)
+
+    def test_quick_deploy_writes_the_same_image(self):
+        slug = repository_slug()
+        deploy = read("quick-deploy.sh")
+        self.assertIn("image: ghcr.io/%s:latest" % slug.lower(), deploy)
+        self.assertIn("https://raw.githubusercontent.com/%s/main/quick-deploy.sh" % slug,
+                      deploy)
+
+    def test_base_image_is_pinned_to_a_digest(self):
+        bases = re.findall(r"^FROM\s+(\S+)", read("Dockerfile"), re.M)
+        self.assertEqual(len(bases), 1, bases)
+        self.assertRegex(bases[0], r"^python:3\.12-alpine@sha256:[0-9a-f]{64}$")
 
 
 class RepoHygieneTests(unittest.TestCase):
@@ -72,7 +115,7 @@ class RepoHygieneTests(unittest.TestCase):
 
     # 运行时数据与打包产物（.gitignore 里那些）：它们不是源码，不该被扫。
     SKIP_DIRS = (".git", "__pycache__", "node_modules", "accounts", "usage",
-                 "logs", "suite-logs", "dist", "python")
+                 "logs", "suite-logs", "dist", "python", ".test-artifacts")
 
     def test_no_conflict_markers_in_the_tree(self):
         offenders = []

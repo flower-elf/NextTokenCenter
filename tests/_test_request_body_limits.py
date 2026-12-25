@@ -4,14 +4,15 @@ import json
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-body-limits-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-body-limits-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 # 上限与客户端超时在模块导入时从环境变量读取
@@ -105,6 +106,25 @@ class BodyLimitTests(unittest.TestCase):
         status, _ = self.exchange(self.chunked(b"/panel/login",
                                                [(b"%x" % len(body), body)]))
         self.assertIn(" 401 ", status)
+
+    def test_an_unterminated_chunked_body_is_dropped_within_budget(self):
+        # 客户端只发一个块、不发终止块：拒绝应答不能被排空无限拖住。
+        started = time.time()
+        with mock.patch.object(proxy.Handler, "DRAIN_BODY_TIMEOUT", 0.3):
+            status, _ = self.exchange(
+                self.chunked(b"/settings/save", [(b"5", b"hello")], terminate=False),
+                wait=5)
+        self.assertIn(" 401 ", status)
+        self.assertLess(time.time() - started, 2.0)
+
+    def test_a_content_length_body_that_never_arrives_is_dropped_within_budget(self):
+        started = time.time()
+        raw = (b"POST /settings/save HTTP/1.1\r\nHost: x\r\n"
+               b"Content-Length: 100\r\n\r\n")
+        with mock.patch.object(proxy.Handler, "DRAIN_BODY_TIMEOUT", 0.3):
+            status, _ = self.exchange(raw, wait=5)
+        self.assertIn(" 401 ", status)
+        self.assertLess(time.time() - started, 2.0)
 
 
 class PanelInputTests(unittest.TestCase):

@@ -4,9 +4,9 @@
 import json
 import os
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_settings as S
 
@@ -30,7 +30,7 @@ def write_settings(d, entries):
 print("[1] a new row cannot reuse the id of a row deleted earlier")
 
 # 复现按位置取 id 的冲突场景：存 0..2 三行、删第 1 行、再在 index 1 追加新行。
-d = tempfile.mkdtemp(prefix="wb-keyids-")
+d = temp_dir("wb-keyids-")
 S.set_api_keys(d, [
     {"id": "k0", "name": "a", "key": "k-a"},
     {"id": "k1", "name": "b", "key": "k-b"},
@@ -49,7 +49,7 @@ check("existing rows keep their ids", ids[:2] == ["k0", "k2"], ids)
 print()
 print("[2] a legacy file with a duplicate id is read back with unique ids")
 
-d2 = tempfile.mkdtemp(prefix="wb-keyids-")
+d2 = temp_dir("wb-keyids-")
 write_settings(d2, [
     {"id": "k6", "name": "ChatGPT-HOME_Global", "key": "key-2a1c", "realm": "intl"},
     {"id": "k6", "name": "123", "key": "key-881c", "realm": "cn"},
@@ -77,7 +77,7 @@ check("the 123 row still holds its own key",
 print()
 print("[4] a blank id on a legacy row does not swallow the stored key")
 
-d3 = tempfile.mkdtemp(prefix="wb-keyids-")
+d3 = temp_dir("wb-keyids-")
 write_settings(d3, [{"id": "", "name": "solo", "key": "key-solo"}])
 entries = S.api_keys(d3)
 check("a blank id is filled in on read", entries[0]["id"] != "", entries)

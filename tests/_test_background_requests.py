@@ -5,10 +5,10 @@ thread_source=user 本身不算用户标记。不需要网络。
 import json
 import os
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-background-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-background-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 

@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from functools import wraps
 
 import wb_accounts
 import wb_activity
@@ -208,10 +209,12 @@ def _proxy_header_ip(value):
         return None
 
 
-def login_rate_limit_key(peer_ip, headers):
-    """限流键：对端可信时取代理头里的真实客户端 IP，否则取对端地址。X-Real-IP 优先
+def client_ip(peer_ip, headers):
+    """客户端地址：对端可信时取代理头里的真实客户端 IP，否则取对端地址。X-Real-IP 优先
     （nginx 里放的就是真实来源），其次取 X-Forwarded-For 链上最左的第一个地址；头不可用
-    时回退到对端地址，不能拿解析不出来的串当键。"""
+    时回退到对端地址，不能拿解析不出来的串当键。
+
+    登录限流、Key 的 IP 白名单与用量审计的 ip 字段共用这一个判定。"""
     if not peer_is_trusted(peer_ip):
         return peer_ip
     real = _proxy_header_ip(headers.get("X-Real-IP") if headers else None)
@@ -296,8 +299,7 @@ def probe_account(account, model=None, timeout=30):
     body = json.dumps(upstream_body, ensure_ascii=False).encode("utf-8")
     req = wb_upstream_pool.Request(
         chat_url, data=body, method="POST",
-        headers=account.headers(purpose="chat",
-                                model=upstream_body.get("model") or model))
+        headers=account.headers(purpose="chat"))
     t0 = time.time()
     try:
         with wb_accounts.urlopen(req, timeout=timeout, proxy=account.proxy) as resp:
@@ -347,20 +349,45 @@ def probe_account(account, model=None, timeout=30):
         return row
 
 
+def _atomic_settings_save(method):
+    """面板保存的写入先落在内存副本上，方法末尾显式 commit 才落盘。
+
+    任一字段校验失败时方法提前返回，finally 里的 rollback 丢弃副本，返回 400 的
+    请求不会改动 settings.json，也不会留下 Key 的软删除。
+    """
+
+    @wraps(method)
+    def wrapper(self):
+        transaction = wb_settings.SettingsTransaction(_g().ACCOUNTS_DIR)
+        transaction.__enter__()
+        self._settings_transaction = transaction
+        self._settings_after_commit = []
+        try:
+            return method(self)
+        finally:
+            transaction.rollback()
+
+    return wrapper
+
+
 class PanelRoutes(object):
     def _get_dashboard(self):
         return self._dashboard()
 
     def _get_panel_status(self):
         # 不带 token 也作答：看板要先知道是否显示登录页，才谈得上持有会话。
+        authenticated = self._panel_ok()
+        # 设置文件读不出来时这里抛 SettingsError，由 HTTP 层统一转成 500；
+        # 默认口令状态只在已登录时返回，匿名调用方不需要它。
+        default_password = wb_settings.panel_password_is_default(_g().ACCOUNTS_DIR)
         info = {
             "panel_password_required": True,
-            "panel_password_is_default": wb_settings.panel_password_is_default(_g().ACCOUNTS_DIR),
-            "authenticated": self._panel_ok(),
+            "authenticated": authenticated,
         }
         # key 是否存在不算秘密；值不出进程，设置接口只报掩码形式。
         info["api_key_set"] = bool(_g().API_KEY)
-        if self._panel_ok():
+        if authenticated:
+            info["panel_password_is_default"] = default_password
             counts = _g().provider_counts()
             info["accounts"] = counts["total"]
             info["accounts_ready"] = counts["ready"]
@@ -484,9 +511,14 @@ class PanelRoutes(object):
             days = int(raw_days) if raw_days != "" else None
         except (TypeError, ValueError):
             days = None
-        return self._json(200, wb_usage_trend.usage_trend(days=days, realm=req_realm,
-                                           range=req_range, since=req_since,
-                                           until=req_until))
+        try:
+            payload = wb_usage_trend.usage_trend(days=days, realm=req_realm,
+                                                 range=req_range,
+                                                 since=req_since,
+                                                 until=req_until)
+        except ValueError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        return self._json(200, payload)
 
     def _get_accounts_credit_events(self, query):
         if not self._authorized():
@@ -864,6 +896,7 @@ class PanelRoutes(object):
     def _dashboard(self):
         return self._send_web_file(_g().WEB_INDEX)
 
+    @_atomic_settings_save
     def _handle_settings_save(self):
         payload = self._payload_or_error()
         if payload is None:
@@ -1077,7 +1110,7 @@ class PanelRoutes(object):
                 wb_codearts.save_config(_g().ACCOUNTS_DIR, raw)
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
-            wb_codearts.invalidate_models()
+            self._settings_after_commit.append(wb_codearts.invalidate_models)
             reply["codearts"] = wb_codearts.masked_config(_g().ACCOUNTS_DIR)
 
         # 四条限额归在 "limits" 下，按出口分组保存。
@@ -1133,7 +1166,8 @@ class PanelRoutes(object):
             reply["limits"] = wb_settings.limits_snapshot(_g().ACCOUNTS_DIR)
         if touched:
             # 守卫设置对两个提供方同时生效：删除或改值都要立刻重推，值为 0 也推。
-            wb_usage.apply_pool_guards(refresh=True)
+            self._settings_after_commit.append(
+                lambda: wb_usage.apply_pool_guards(refresh=True))
 
         if "pricing_enabled" in payload:
             raw = payload.get("pricing_enabled")
@@ -1143,7 +1177,7 @@ class PanelRoutes(object):
             wb_settings.set_pricing_enabled(_g().ACCOUNTS_DIR, raw)
             reply["pricing_enabled"] = raw
             if _g().PRICING:
-                _g().PRICING.wake()
+                self._settings_after_commit.append(_g().PRICING.wake)
         if "cost_estimate" in payload:
             try:
                 reply["cost_estimate"] = wb_settings.set_cost_estimate(
@@ -1165,9 +1199,12 @@ class PanelRoutes(object):
                 return self._error(400, "pricing_refresh_minutes cannot be negative",
                                    "invalid_request_error")
             stored = wb_settings.set_pricing_refresh_minutes(_g().ACCOUNTS_DIR, minutes)
-            if _g().PRICING:
+            refresher = _g().PRICING
+            if refresher:
                 # 正在等待的线程当场取用新间隔。
-                _g().PRICING.set_interval(stored)
+                self._settings_after_commit.append(
+                    lambda refresher=refresher, stored=stored:
+                    refresher.set_interval(stored))
             reply["pricing_refresh_minutes"] = stored
         if "credits_refresh_hours" in payload:
             # 积分余额允许多旧才由后台刷新器更新；0 表示关掉刷新器。
@@ -1186,7 +1223,7 @@ class PanelRoutes(object):
             reply["credits_refresh_hours"] = \
                 wb_settings.set_credits_refresh_hours(_g().ACCOUNTS_DIR, hours)
             if _g().CREDITS_REFRESHER:
-                _g().CREDITS_REFRESHER.wake()
+                self._settings_after_commit.append(_g().CREDITS_REFRESHER.wake)
         if "pricing_variant_inherit" in payload:
             # 严格 JSON 布尔：字符串 "false" 为真值，会把功能悄悄打开。
             raw = payload.get("pricing_variant_inherit")
@@ -1199,8 +1236,11 @@ class PanelRoutes(object):
             if _g().PRICING and previous != raw:
                 # 开关只在下次抓取生效——刷新会丢掉（关）或补上（开）后缀继承的
                 # 指派——所以立刻踢一次，不等间隔走完。
-                threading.Thread(target=_g().PRICING.run_once, daemon=True,
-                                 name="price-refresh-inherit").start()
+                refresher = _g().PRICING
+                self._settings_after_commit.append(
+                    lambda refresher=refresher: threading.Thread(
+                        target=refresher.run_once, daemon=True,
+                        name="price-refresh-inherit").start())
                 reply["pricing_refresh_started"] = True
         if "enable_anthropic_messages" in payload:
             raw = payload.get("enable_anthropic_messages")
@@ -1314,7 +1354,8 @@ class PanelRoutes(object):
                 return self._error(400, str(exc), "invalid_request_error")
             runtime_saved = True
         if runtime_saved:
-            _g().apply_runtime_settings()
+            self._settings_after_commit.append(
+                lambda: _g().apply_runtime_settings())
         if "scheduler_hours" in payload:
             try:
                 cleaned = wb_settings.set_scheduler_hours(
@@ -1323,7 +1364,10 @@ class PanelRoutes(object):
                 return self._error(400, str(exc), "invalid_request_error")
             reply["scheduler_hours"] = cleaned
             if _g().SCHEDULER:
-                _g().SCHEDULER.apply_schedule(cleaned)
+                scheduler = _g().SCHEDULER
+                self._settings_after_commit.append(
+                    lambda scheduler=scheduler, cleaned=cleaned:
+                    scheduler.apply_schedule(cleaned))
         if "daily_chat_model" in payload:
             raw = payload.get("daily_chat_model") or ""
             # 空值把覆盖清回内建 id；非空必须像模型 id，乱填的值会在每次日跑时
@@ -1370,7 +1414,8 @@ class PanelRoutes(object):
                     reply[key] = setter(_g().ACCOUNTS_DIR, payload.get(key))
                     log_db_touched = True
             if log_db_touched:
-                _g().apply_log_db_settings()
+                self._settings_after_commit.append(
+                    lambda: _g().apply_log_db_settings())
         if "update_check_enabled" in payload:
             # 严格 JSON 布尔：字符串 "false" 为真值，会悄悄开始 GitHub 调用。
             raw = payload.get("update_check_enabled")
@@ -1381,7 +1426,7 @@ class PanelRoutes(object):
             reply["update_check_enabled"] = raw
             if _g().UPDATES and raw:
                 # 打开开关不该等轮询睡眠走完。
-                _g().UPDATES.wake()
+                self._settings_after_commit.append(_g().UPDATES.wake)
         if "update_check_interval_hours" in payload:
             raw = payload.get("update_check_interval_hours")
             if isinstance(raw, bool) or not isinstance(raw, int):
@@ -1395,7 +1440,7 @@ class PanelRoutes(object):
                 wb_settings.set_update_check_interval_hours(_g().ACCOUNTS_DIR, raw)
             if _g().UPDATES:
                 # 新间隔可能已经放行，立刻让后台线程重新判断一次。
-                _g().UPDATES.wake()
+                self._settings_after_commit.append(_g().UPDATES.wake)
         if "upstream" in payload:
             raw = payload.get("upstream")
             if not isinstance(raw, dict):
@@ -1428,6 +1473,10 @@ class PanelRoutes(object):
                 return self._error(400, str(exc), "invalid_request_error")
             wb_settings.set_prompt_config(_g().ACCOUNTS_DIR, patch)
             reply["prompt"] = wb_settings.prompt_config(_g().ACCOUNTS_DIR)
+        # 全部字段校验通过，把副本一次落盘，然后才触发运行时副作用。
+        self._settings_transaction.commit()
+        for action in self._settings_after_commit:
+            action()
         reply.update(_g().runtime_settings_view())
         return self._json(200, reply)
 
@@ -1760,25 +1809,25 @@ class PanelRoutes(object):
             return
         if path == "/panel/login":
             peer_ip = self.client_address[0] if hasattr(self, "client_address") and self.client_address else "127.0.0.1"
-            # 限流键不能直接取对端地址：反向代理后对端是代理本身，见 login_rate_limit_key
-            client_ip = login_rate_limit_key(peer_ip, getattr(self, "headers", None))
+            # 对端是反向代理时不能直接拿代理地址分桶，见 client_ip。
+            client_addr = client_ip(peer_ip, getattr(self, "headers", None))
             now = time.time()
             with _login_lock:
                 _prune_login_attempts(now)
-                attempts = [t for t in _login_attempts.get(client_ip, []) if now - t < 60]
-                _login_attempts[client_ip] = attempts
+                attempts = [t for t in _login_attempts.get(client_addr, []) if now - t < 60]
+                _login_attempts[client_addr] = attempts
                 if len(attempts) >= 5:
                     wait_sec = int(60 - (now - attempts[0]))
                     return self._error(429, f"too many login attempts, please wait {max(1, wait_sec)}s", "rate_limit_error")
             password = str(payload.get("password") or "")
             if not wb_settings.verify_panel_password(_g().ACCOUNTS_DIR, password):
                 with _login_lock:
-                    _login_attempts.setdefault(client_ip, []).append(now)
+                    _login_attempts.setdefault(client_addr, []).append(now)
                 # 短退避，缓解自动化暴力尝试。
                 time.sleep(0.5)
                 return self._error(401, "invalid panel password", "invalid_request_error")
             with _login_lock:
-                _login_attempts.pop(client_ip, None)
+                _login_attempts.pop(client_addr, None)
             token = _g().PANEL.create()
             return self._json(200, {
                 "ok": True,
@@ -1799,9 +1848,8 @@ class PanelRoutes(object):
             if len(new) < 4:
                 return self._error(400, "new password must be at least 4 characters", "invalid_request_error")
             wb_settings.set_panel_password(_g().ACCOUNTS_DIR, new)
-            if new != wb_settings.DEFAULT_PANEL_PASSWORD:
-                # 改密会让其他浏览器会话全部失效。
-                _g().PANEL.revoke_all()
+            # 改密会让其他浏览器会话全部失效，改回默认口令时同样如此。
+            _g().PANEL.revoke_all()
             token = _g().PANEL.create()
             return self._json(200, {"ok": True, "token": token})
         return self._error(404, "not found", "invalid_request_error")

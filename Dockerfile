@@ -1,5 +1,6 @@
 # WorkBuddy Multi-Account Reverse Proxy Gateway
-FROM python:3.12-alpine
+# 固定多架构 manifest list 的摘要：标签随上游更新漂移，摘要不会。
+FROM python:3.12-alpine@sha256:e064671ca452259bab50e8e2c7bd896e39e9a343bb06ca25234adf6fe18d0fc7
 
 ENV PYTHONUNBUFFERED=1     HOST=0.0.0.0     PORT=8788     API_KEY=     TZ=Asia/Shanghai
 
@@ -13,6 +14,8 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
 
 COPY app/ ./app/
+# 价格快照按项目根布局放入镜像：wb_pricing 从 app 的上级目录读取 pricing/pricing.json。
+COPY pricing/ ./pricing/
 
 RUN mkdir -p /app/accounts /app/usage
 

@@ -15,6 +15,7 @@
 Run with the current interpreter (python tests/run_all.py disabled_models).
 """
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -84,6 +85,7 @@ class ModelDisabledTests(unittest.TestCase):
     def test_disabled_account_is_not_a_candidate_for_that_model(self):
         # 池子侧的实际后果：pick 不把它算作该模型的可选账号
         directory = tempfile.mkdtemp(prefix="deny-pick-")
+        self.addCleanup(shutil.rmtree, directory, True)
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = [make_account("p-a", ["glm-5.3"]), make_account("p-b")]
         self.assertEqual(pool.count_ready("cn", model="glm-5.3"), 1)
@@ -98,6 +100,7 @@ class ModelDisabledTests(unittest.TestCase):
 class SetDisabledModelsTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.mkdtemp(prefix="deny-set-")
+        self.addCleanup(shutil.rmtree, self.directory, True)
         self.pool = wb_accounts.AccountPool(self.directory, log=lambda _m: None)
         self.pool.accounts = [make_account("s-a"), make_account("s-b")]
 

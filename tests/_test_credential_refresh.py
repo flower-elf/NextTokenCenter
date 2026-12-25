@@ -90,6 +90,12 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(call["headers"]["X-Product"], "SaaS")
         self.assertEqual(call["headers"]["X-IDE-Type"], "CLI")
         self.assertEqual(call["headers"]["X-IDE-Name"], "CLI")
+        self.assertEqual(call["headers"]["User-Agent"],
+                         "CLI/2.191.9 CodeBuddy/2.191.9 CLI/2.191.9")
+        self.assertEqual(call["headers"]["X-Client-Version"], "2.191.9")
+        self.assertEqual(call["headers"]["X-Client-Platform"], "windows")
+        self.assertEqual(call["headers"]["X-Client-Product"], "CodeBuddy")
+        self.assertEqual(call["headers"]["X-Requested-With"], "XMLHttpRequest")
         self.assertEqual(call["headers"]["X-User-Id"], "uid-1")
         self.assertEqual(call["headers"]["Authorization"], "Bearer " + self.old_token)
         self.assertNotIn("X-Product-Version", call["headers"])
@@ -108,7 +114,7 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(call["url"], "https://www.workbuddy.cn/v2/plugin/auth/token/refresh")
         self.assertTrue(call["headers"]["User-Agent"].startswith("WorkBuddy/"))
         self.assertEqual(call["headers"]["X-IDE-Type"], "WorkBuddy")
-        self.assertEqual(call["headers"]["X-IDE-Version"], "5.9.3")
+        self.assertEqual(call["headers"]["X-IDE-Version"], "5.13.2")
         self.assertNotIn("X-Env-ID", call["headers"])
 
         other = wb_accounts.Account({
@@ -139,8 +145,10 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(call["url"], "https://copilot.tencent.com/v2/plugin/auth/token/refresh")
         self.assertTrue(call["headers"]["User-Agent"].startswith("VSCode/"))
         self.assertEqual(call["headers"]["X-IDE-Type"], "VSCode")
-        self.assertEqual(call["headers"]["X-Product-Version"], "4.12.39997873")
+        self.assertEqual(call["headers"]["X-Product-Version"], "5.1.46889733")
         self.assertEqual(call["headers"]["X-Env-ID"], "production")
+        self.assertIn("X-Request-Trace-Id", call["headers"])
+        self.assertNotIn("Agent/CBC", call["headers"]["User-Agent"])
 
     def test_response_expires_at_wins_over_expires_in(self):
         expires = (self.now + 7200) * 1000

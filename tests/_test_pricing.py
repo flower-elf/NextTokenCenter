@@ -3,13 +3,15 @@
 import calendar
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_TMP = tempfile.mkdtemp(prefix="wb-price-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-price-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -18,6 +20,9 @@ import wb_pricing
 import wb_proxy as P
 import wb_usage as U
 import wb_usage_recent as R
+
+# 本套件验证随包快照本身，不能被外部指定的快照路径替换。
+os.environ.pop("WB_PRICING_FILE", None)
 
 
 def utc_ts(text):
@@ -37,6 +42,39 @@ class PricingEngineTests(unittest.TestCase):
         # 随包快照被裁断时唯一能发现的检查：锚点模型少于十个时其余用例照样通过。
         self.assertIn("models", self.pricing)
         self.assertGreater(len(self.pricing["models"]), 10)
+
+    def test_snapshot_layouts_are_reachable(self):
+        # 仓库、便携包与 Docker 都是「项目根 pricing/ + app/」的布局；把快照
+        # 放进 app/pricing/ 的部署也要能找到。
+        with tempfile.TemporaryDirectory(prefix="wb-price-layout-") as tmp:
+            app = os.path.join(tmp, "app")
+            os.makedirs(app)
+            root = os.path.join(tmp, "pricing")
+            os.makedirs(root)
+            root_file = os.path.join(root, "pricing.json")
+            with open(root_file, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            self.assertEqual(wb_pricing._pricing_file_near(app), root_file)
+            os.remove(root_file)
+            inner = os.path.join(app, "pricing")
+            os.makedirs(inner)
+            inner_file = os.path.join(inner, "pricing.json")
+            with open(inner_file, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            self.assertEqual(wb_pricing._pricing_file_near(app), inner_file)
+            self.assertIsNone(wb_pricing._pricing_file_near(
+                os.path.join(tmp, "empty-app")))
+
+    def test_runtime_loads_the_disk_snapshot(self):
+        # 仓库根 pricing/pricing.json 存在时必须真的被加载；退回内嵌副本时
+        # 快照被裁断也看不出来。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "pricing", "pricing.json")
+        with open(path, encoding="utf-8") as fh:
+            disk = json.load(fh)
+        self.assertEqual(wb_pricing._candidate_file(), path)
+        self.assertIsNot(wb_pricing.load_pricing(), wb_pricing._INLINE)
+        self.assertEqual(wb_pricing.load_pricing(), disk)
 
     def test_every_entry_is_usd_with_a_base_price(self):
         # 单一来源、统一形状。面板把这个数字标成 OpenRouter 的价格，残留的 vendor schedule 或混入的 CNY 条目会让标注失真。
@@ -339,6 +377,7 @@ class PricingPolicyTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-price-policy-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self._previous = wb_pricing.data_dir()
         wb_pricing.set_data_dir(self.dir)
         # 用真实、较新的时间戳：刷新器用墙钟打时间，编造的纪元时刻看起来像

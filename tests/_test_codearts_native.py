@@ -21,6 +21,7 @@ ACCOUNTS = os.environ["ACCOUNTS_DIR"]
 import wb_codearts as C  # noqa: E402
 import wb_codearts_crypto as crypto  # noqa: E402
 import wb_settings  # noqa: E402
+import wb_translate as T  # noqa: E402
 from _fake_codearts import start_server, stop_server, verify_signature  # noqa: E402
 
 PASS = FAIL = 0
@@ -678,6 +679,57 @@ try:
           acct.active_concurrent)
     pool.release(acct)
     pool.set_concurrency_limit("u1", 1)
+
+    print("== truncated stream ==")
+    pool.acquire(acct)
+    truncated = C.CodeArtsStream(io.BytesIO(
+        b'data: {"choices":[{"index":0,"delta":{"content":"half"}}]}\n\n'
+        b'data: {"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\n'),
+        "model", acct, acct.pool)
+    frames = b"".join(truncated)
+    check("a truncated stream never fabricates a stop finish_reason",
+          b'"finish_reason": "stop"' not in frames, frames)
+    check("a truncated stream never sends [DONE]",
+          b"data: [DONE]" not in frames, frames)
+    check("the truncation is reported as an error frame",
+          b'"error"' in frames and b"terminal event" in frames, frames)
+    check("usage seen before EOF is still reported",
+          b'"usage"' in frames and b'"prompt_tokens":3' in frames.replace(b" ", b""),
+          frames)
+    check("the truncated stream returns its slot before close",
+          acct.active_concurrent == 0, acct.active_concurrent)
+    truncated.close()
+    check("closing after truncation does not release again",
+          acct.active_concurrent == 0, acct.active_concurrent)
+
+    pool.acquire(acct)
+    empty = C.CodeArtsStream(io.BytesIO(b""), "model", acct, acct.pool)
+    empty.preflight()
+    empty_frames = b"".join(empty)
+    check("an EOF before the first event is an error, not an empty success",
+          b'"error"' in empty_frames and b"data: [DONE]" not in empty_frames
+          and b'"finish_reason"' not in empty_frames, empty_frames)
+    check("the preflight EOF stream also returns its slot once",
+          acct.active_concurrent == 0, acct.active_concurrent)
+
+    pool.acquire(acct)
+    aggregate_probe = C.CodeArtsStream(
+        io.BytesIO(b'data: {"choices":[{"index":0,"delta":{"content":"half"}}]}\n\n'
+                   b'data: {"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\n'),
+        "model", acct, acct.pool)
+    raised = None
+    try:
+        T.aggregate_stream(aggregate_probe, "model", None)
+    except T.UpstreamStreamError as exc:
+        raised = exc
+    check("non-stream aggregation also rejects the truncated stream",
+          raised is not None and "terminal event" in str(raised), raised)
+    check("usage seen before EOF rides on the aggregate error",
+          getattr(raised, "usage", None) == {"prompt_tokens": 3, "completion_tokens": 1},
+          getattr(raised, "usage", None))
+    aggregate_probe.close()
+    check("the aggregate probe returned its slot once after close",
+          acct.active_concurrent == 0, acct.active_concurrent)
 
     print("== named tool choice ==")
     tool_body = C.build_chat_body({

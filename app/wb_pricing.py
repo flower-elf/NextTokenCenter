@@ -748,14 +748,30 @@ _lock = threading.Lock()
 _file_cache = {"key": None, "data": None}
 
 
+def _pricing_file_near(app_dir):
+    """app 目录布局下的快照路径；两处都没有时为 None。
+
+    权威位置是项目根的 pricing/pricing.json，仓库、便携包与 Docker 都按这个
+    布局放置；app/pricing/ 只兼容把快照塞进程序目录的部署。
+    """
+    for path in (os.path.join(os.path.dirname(app_dir), "pricing",
+                              "pricing.json"),
+                 os.path.join(app_dir, "pricing", "pricing.json")):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def _candidate_file():
-    """带外快照路径；未配置时为 None。"""
+    """带外快照路径；没有可用文件时为 None。
+
+    环境变量优先，其次按 _pricing_file_near 的布局查找。刷新工具写的是项目
+    根目录那一份。
+    """
     env = os.environ.get("WB_PRICING_FILE")
     if env:
         return env
-    here = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(here, "pricing", "pricing.json")
-    return path if os.path.isfile(path) else None
+    return _pricing_file_near(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_pricing():
@@ -792,6 +808,14 @@ def _as_float(value, default=0.0):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _row_model(row):
+    """一行的模型名：非字符串按 unknown 处理，拿它做字典键不会抛 TypeError。"""
+    if not isinstance(row, dict):
+        return "unknown"
+    model = row.get("model")
+    return model if isinstance(model, str) else "unknown"
 
 
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -861,7 +885,7 @@ def compute_row(row, pricing=None):
     if not row:
         return {"cny": 0.0, "known": False, "band": None, "rates": None}
     pricing = pricing if pricing is not None else load_pricing()
-    entry = (pricing.get("models") or {}).get(row.get("model"))
+    entry = (pricing.get("models") or {}).get(_row_model(row))
     if not isinstance(entry, dict):
         return {"cny": 0.0, "known": False, "band": None, "rates": None}
     meta = pricing.get("meta") or {}
@@ -1504,6 +1528,8 @@ def current_policy_id(model):
     总开关关闭时一概不定价：不盖引用，也不生成按需策略。"""
     if not pricing_enabled():
         return None
+    if not isinstance(model, str):
+        model = "unknown"
     _at, assignment = current_assignment()
     pid = assignment.get(model)
     if pid:
@@ -1858,6 +1884,8 @@ def policy_ref_at(epoch_sec, model):
     timeline = load_timeline()
     if not timeline:
         return None, False
+    if not isinstance(model, str):
+        model = "unknown"
     stamp = _as_float(epoch_sec)
     index = bisect.bisect_right(_timeline_ats(timeline), stamp) - 1
     if index < 0:
@@ -1989,7 +2017,7 @@ def cost_for_row(row, details=True, enabled=None, pricing_doc=None):
         if details:
             cost.update(_no_details())
         return cost
-    model = row.get("model")
+    model = _row_model(row)
     pid = row.get("cost_policy")
     backfilled = False
     if not pid:

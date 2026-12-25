@@ -22,17 +22,40 @@ def _trend_day_start(ts):
     return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
 
 
+def _trend_response(payload, now, refresh_until):
+    """命中缓存时把滚动窗口的上界换成当前时刻。
+
+    拷贝顶层与 window，缓存对象本身不改；桶列表共享，调用方只读。
+    """
+    if not refresh_until:
+        return payload
+    out = dict(payload)
+    out["window"] = dict(payload["window"])
+    out["window"]["until"] = now
+    return out
+
+
 def usage_trend(days=None, realm=None, range=None, since=None, until=None, ttl=None):
-    """看板趋势图的按桶统计；无数据的桶补零。"""
+    """看板趋势图的按桶统计；无数据的桶补零。
+
+    since/until 非法或明显越界时抛 ValueError，由 HTTP 层回 400。滚动窗口的
+    缓存键取最后一个桶的右边界，不取 time.time()，同一窗口在轮询之间才能命中；
+    窗口上界在返回时按当前时刻刷新，缓存对象不被原地改写。
+    """
     ttl = wb_usage._STATS_TTL if ttl is None else float(ttl)
     now = time.time()
     realm = wb_usage.realm_scope(realm) or "all"
     range_key = str(range or "").strip().lower()
+    since_bound = wb_usage.epoch_bound(since, "since")
+    until_bound = wb_usage.epoch_bound(until, "until")
     step = 86400
     granularity = "day"
     bucket_start = wb_usage._local_midnight(days_back=13)
     count = 14
-    window_until = now
+    window_until = None
+    # 滚动窗口的扫描上界与响应上界都是“现在”；today 与显式 custom 窗口
+    # 有固定右边界，不随轮询刷新。
+    refresh_until = True
 
     if days not in (None, ""):
         try:
@@ -45,7 +68,7 @@ def usage_trend(days=None, realm=None, range=None, since=None, until=None, ttl=N
         granularity = "hour"
         bucket_start = _trend_day_start(now)
         count = 24
-        window_until = bucket_start + 86400
+        refresh_until = False
     elif range_key in ("week", "month"):
         lo, _hi = wb_usage.range_window(range_key)
         bucket_start = int(lo)
@@ -54,24 +77,26 @@ def usage_trend(days=None, realm=None, range=None, since=None, until=None, ttl=N
         count = 90
         bucket_start = int(wb_usage._local_midnight(days_back=count - 1))
     elif range_key == "custom":
-        try:
-            start_raw = float(since) if since is not None else now
-        except (TypeError, ValueError):
-            start_raw = now
+        start_raw = since_bound if since_bound is not None else now
         bucket_start = _trend_day_start(start_raw)
-        if until is not None:
-            try:
-                window_until = float(until)
-            except (TypeError, ValueError):
-                window_until = now
-        count = max(1, int((_trend_day_start(window_until) - bucket_start) // 86400) + 1)
+        window_until = until_bound
+        refresh_until = until_bound is None
+        count = max(1, int((_trend_day_start(
+            window_until if window_until is not None else now)
+            - bucket_start) // 86400) + 1)
     bucket_start = int(bucket_start)
+    bucket_end = bucket_start + count * step
+    if window_until is None:
+        window_until = now if refresh_until else bucket_end
+    # 滚动窗口的键用桶右边界；显式 custom 上界本身就是稳定输入，也用它
+    # 区分桶数相同但上界不同的窗口。
+    cache_until = window_until if not refresh_until else bucket_end
 
-    cache_key = (granularity, bucket_start, count, realm, window_until)
+    cache_key = (granularity, bucket_start, count, realm, cache_until)
     with _trend_cache_lock:
         hit = _trend_cache.get(cache_key)
         if hit is not None and ttl > 0 and (now - hit[0]) < ttl:
-            return hit[1]
+            return _trend_response(hit[1], now, refresh_until)
 
     buckets = []
     for i in _range(count):
@@ -120,5 +145,5 @@ def usage_trend(days=None, realm=None, range=None, since=None, until=None, ttl=N
                "buckets": buckets}
     if ttl > 0:
         with _trend_cache_lock:
-            _trend_cache[cache_key] = (now, payload)
-    return payload
+            wb_usage._stats_cache_store(_trend_cache, cache_key, (now, payload))
+    return _trend_response(payload, now, refresh_until)

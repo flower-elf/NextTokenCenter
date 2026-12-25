@@ -3,6 +3,7 @@
 协议层在 wb_media，出站层在 wb_media_client，异步任务表在 wb_media_tasks；
 这里只做路由、开关、选号与响应整形。方法以 MediaRoutes 混入 Handler。
 """
+import base64
 import os
 import threading
 import time
@@ -65,6 +66,41 @@ def _as_text(value):
     return value if isinstance(value, str) else ""
 
 
+#: 任务列表一次最多返回的条数。
+MAX_TASK_LIST_LIMIT = 200
+
+
+def _image_item(account, outcome, want):
+    """按客户端请求的 response_format 整形单张图片。
+
+    上游只给一种形状：要 url 时给 url，要 b64_json 时下载后转 base64；
+    要 b64_json 时给 base64，要 url 时转成 data URL。发给上游的请求体不受影响。
+    """
+    item = {}
+    if want == "b64_json":
+        if outcome.get("b64"):
+            item["b64_json"] = outcome["b64"]
+        else:
+            data = wb_media_client.fetch_bytes(account, outcome["url"])
+            item["b64_json"] = base64.b64encode(data).decode("ascii")
+    else:
+        if outcome.get("url"):
+            item["url"] = outcome["url"]
+        else:
+            text = outcome["b64"]
+            try:
+                raw = base64.b64decode(text, validate=False)
+            except ValueError:
+                raise wb_media.MediaError("UPSTREAM", "上游返回的 b64_json 不是合法 base64")
+            mime = wb_media_client.sniff_image_mime(raw, fallback=None)
+            if mime is None:
+                raise wb_media.MediaError("UPSTREAM", "上游返回的 b64_json 不是图片")
+            item["url"] = "data:%s;base64,%s" % (mime, text)
+    if outcome.get("revised_prompt"):
+        item["revised_prompt"] = outcome["revised_prompt"]
+    return item
+
+
 def media_tasks():
     global _TASKS
     with _TASKS_LOCK:
@@ -86,9 +122,17 @@ def media_tasks():
 
 def _submit_video_task(task):
     realm = task.get("realm") or "cn"
+    key_id = task.get("key") or ""
+    seconds = task.get("seconds")
+    cost = wb_media.estimate_cost("video", seconds)
+    config = wb_settings.media_config(_g().ACCOUNTS_DIR)
+    if not _spend_allowed(key_id, cost, int(config.get("daily_credits_per_key") or 0)):
+        raise wb_media.MediaError(
+            "NO_CREDIT", "本 Key 今日的媒体积分额度已用完，排队任务未提交上游")
     account = _pick_account(realm, task.get("model") or "", set())
     submission = wb_media_client.submit_video(account, task.get("body") or {})
     account.note_success(model=task.get("model") or "")
+    _spend_add(key_id, cost)
     return {"upstream_id": submission["taskId"], "account": account.uid}
 
 
@@ -153,15 +197,16 @@ class MediaRoutes(object):
         _g().log("media error: HTTP %d %s" % (status, exc.message), tag="media")
         return self._error(status, exc.message or exc.code, err_type)
 
-    def _media_realm(self, config):
+    def _media_realm(self, config, requested=""):
+        realm = requested or config["realm"]
         bound = self._key_route()
-        if bound and config["realm"] not in bound:
+        if bound and realm not in bound:
             raise wb_media.MediaError(
                 "INVALID_ARGS",
-                "本 Key 绑定的渠道是 %s，媒体配置在 %s 出口"
+                "本 Key 绑定的渠道是 %s，请求的媒体出口是 %s"
                 % ("、".join(wb_channels.label(r) for r in bound),
-                   wb_channels.label(config["realm"])))
-        return config["realm"]
+                   wb_channels.label(realm)))
+        return realm
 
     def _handle_media_post(self, path, payload):
         if path in ("/v1/videos", "/videos"):
@@ -233,13 +278,10 @@ class MediaRoutes(object):
                     return self._media_error(exc)
                 account.note_success(model=model["id"])
                 _spend_add(key_id, outcome.get("credit") or cost_hint)
-                item = {}
-                if outcome.get("url"):
-                    item["url"] = outcome["url"]
-                else:
-                    item["b64_json"] = outcome.get("b64")
-                if outcome.get("revised_prompt"):
-                    item["revised_prompt"] = outcome["revised_prompt"]
+                try:
+                    item = _image_item(account, outcome, want)
+                except wb_media.MediaError as exc:
+                    return self._media_error(exc)
                 _g().log("media image: %s %dx%d in %.2fs"
                          % (model["id"], count, 1, time.time() - started), tag="media")
                 return self._json(200, {
@@ -256,9 +298,6 @@ class MediaRoutes(object):
                 raise wb_media.MediaError("NO_ROUTE", "not found")
             realm = self._media_realm(config)
             store = media_tasks()
-            if store.pending_count() >= store.max_pending:
-                raise wb_media.MediaError(
-                    "QUEUE_FULL", "生视频队列已满（%d 条）" % store.pending_count())
             models = _catalog(realm)
             wants_image = bool(_as_text(payload.get("image"))
                                or _as_text(payload.get("input_reference")))
@@ -285,51 +324,64 @@ class MediaRoutes(object):
                               int(config.get("daily_credits_per_key") or 0)):
             return self._media_error(wb_media.MediaError(
                 "NO_CREDIT", "本 Key 今日的媒体积分额度已用完"))
-        if store.active_count() >= store.concurrency:
-            task = store.create_pending(model["id"], params, body,
-                                        realm=realm, key=key_id)
+        try:
+            direct = store.reserve_submission()
+        except wb_media.MediaError as exc:
+            return self._media_error(exc)
+        if not direct:
+            try:
+                task = store.create_pending(model["id"], params, body,
+                                            realm=realm, key=key_id)
+            except wb_media.MediaError as exc:
+                return self._media_error(exc)
             public = wb_media.public_task(task)
             public["queue_position"] = store.queue_position(task["id"])
             public["hint"] = "已排队，未提交上游、未扣积分"
             return self._json(202, public)
-        if not _SLOTS.acquire(blocking=False):
-            return self._media_error(wb_media.MediaError(
-                "RATE_LIMIT", "媒体请求并发已满，请稍后重试"))
         try:
+            if not _SLOTS.acquire(blocking=False):
+                return self._media_error(wb_media.MediaError(
+                    "RATE_LIMIT", "媒体请求并发已满，请稍后重试"))
             try:
-                account = _pick_account(realm, model["id"], set())
-                submission = wb_media_client.submit_video(account, body)
-            except wb_media.MediaError as exc:
-                return self._media_error(exc)
-            task = store.create(model["id"], params, account.uid, body,
-                                submission["taskId"], realm=realm,
-                                key=key_id)
-            _spend_add(key_id, cost_hint)
-            _g().log("media video: 已提交 %s (%s, %d 秒)"
-                     % (task["id"], model["id"], params["seconds"]), tag="media")
-            return self._json(202, wb_media.public_task(task))
+                try:
+                    account = _pick_account(realm, model["id"], set())
+                    submission = wb_media_client.submit_video(account, body)
+                except wb_media.MediaError as exc:
+                    return self._media_error(exc)
+                task = store.create(model["id"], params, account.uid, body,
+                                    submission["taskId"], realm=realm,
+                                    key=key_id)
+                _spend_add(key_id, cost_hint)
+                _g().log("media video: 已提交 %s (%s, %d 秒)"
+                         % (task["id"], model["id"], params["seconds"]), tag="media")
+                return self._json(202, wb_media.public_task(task))
+            finally:
+                _SLOTS.release()
         finally:
-            _SLOTS.release()
+            store.release_submission()
 
     def _media_task_public(self, task):
         if not task:
             return None
-        url = None
+        urls = []
         if task.get("status") == "completed" and task.get("videos"):
-            try:
-                url = media_tasks().sign(task["id"])
-            except Exception:
-                url = None
-        return wb_media.public_task(task, content_url=url)
+            store = media_tasks()
+            for index in range(len(task["videos"])):
+                token = store.sign(task["id"], index)
+                urls.append("/v1/media/content/%s?token=%s&index=%d"
+                            % (task["id"], token, index))
+        return wb_media.public_task(task, content_urls=urls)
 
     def _get_media_models(self, query):
         if not self._authorized():
+            return
+        if not self._key_limits_ok(False):
             return
         config = self._media_config()
         if not config["enabled"]:
             return self._error(404, "not found", "invalid_request_error")
         try:
-            realm = query.get("realm", [None])[0] or self._media_realm(config)
+            realm = self._media_realm(config, (query.get("realm") or [""])[0])
             return self._json(200, {"object": "list", "data": _catalog(realm),
                                     "realm": realm})
         except wb_media.MediaError as exc:
@@ -338,16 +390,34 @@ class MediaRoutes(object):
     def _get_media_tasks(self, query):
         if not self._authorized():
             return
-        store = media_tasks()
-        limit = int((query.get("limit") or ["50"])[0] or 50)
-        rows = [self._media_task_public(task) for task in store.list(limit)]
+        if not self._key_limits_ok(False):
+            return
+        raw = (query.get("limit") or [""])[0].strip()
+        limit = 50
+        if raw:
+            try:
+                limit = int(raw)
+            except ValueError:
+                return self._error(
+                    400, "limit 必须是 1 到 %d 的整数" % MAX_TASK_LIST_LIMIT,
+                    "invalid_request_error")
+        if not 1 <= limit <= MAX_TASK_LIST_LIMIT:
+            return self._error(
+                400, "limit 必须是 1 到 %d 的整数" % MAX_TASK_LIST_LIMIT,
+                "invalid_request_error")
+        owner = None if self._panel_ok() else (self._key_id() or "")
+        rows = [self._media_task_public(task)
+                for task in media_tasks().list(limit, key=owner)]
         return self._json(200, {"object": "list", "data": rows})
 
     def _get_media_video(self, path, query):
         if not self._authorized():
             return
+        if not self._key_limits_ok(False):
+            return
+        owner = None if self._panel_ok() else (self._key_id() or "")
         task_id = path.rsplit("/", 1)[-1]
-        task = media_tasks().get(task_id)
+        task = media_tasks().get(task_id, key=owner)
         if task is None:
             return self._error(404, "no such video task", "invalid_request_error")
         return self._json(200, self._media_task_public(task))

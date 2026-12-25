@@ -269,6 +269,24 @@ class ManifestTests(unittest.TestCase):
             self.assertNotIn("pythonw", text.lower(), name)
             self.assertNotIn("console_tail", text, name)
 
+    def test_windows_launchers_quote_and_validate_the_port(self):
+        # 与 .sh 的端口校验对称：非数字端口在 python 启动前就被拒绝；
+        # PORT 与 KEY 一律加引号，含空格或 & 的自填 Key 不会被截断。
+        for name in ("start-wb-proxy.bat", "start-wb-proxy-lan.bat"):
+            text = read(name)
+            self.assertIn('--port "%PORT%"', text, name)
+            self.assertIn("goto bad_port", text, name)
+            self.assertNotIn("--port %PORT%", text, name)
+        lan = read("start-wb-proxy-lan.bat")
+        self.assertIn('--api-key "%KEY%"', lan)
+        self.assertNotIn("--api-key %KEY%", lan)
+
+    def test_posix_launchers_explain_missing_dependencies(self):
+        # 绿色包只内置 Windows 运行时，POSIX 用户要自己装 requirements.txt。
+        for name in ("start-wb-proxy.sh", "start-wb-proxy-lan.sh"):
+            self.assertIn("pip install -r", read(name), name)
+        self.assertIn("requirements.txt", tools.read_manifest())
+
     def test_runtime_data_files_are_listed(self):
         # wb_pricing._candidate_file() 优先读 pricing/pricing.json，缺了它，
         # 包里带的会是模块内联的旧价格。
@@ -915,7 +933,6 @@ class PackageWorkflowTests(unittest.TestCase):
 
     def test_the_package_workflow_builds_and_attaches_the_zip(self):
         package = read(".github", "workflows", "package.yml")
-        self.assertIn("release:\n    types: [published]", package)
         self.assertIn("workflow_call:\n    inputs:\n      tag:", package)
         self.assertIn("workflow_dispatch:\n    inputs:\n      tag:", package)
         self.assertIn("runs-on: windows-latest", package)
@@ -928,9 +945,19 @@ class PackageWorkflowTests(unittest.TestCase):
                         package.index("portable_runtime.py prepare"))
         self.assertNotIn("$RUNTIME_URL", package)
         self.assertIn("dist/next-token-center-v$VERSION.zip", package)
-        self.assertIn("path: dist/*.zip", package)
+        self.assertIn("path: |\n          dist/*.zip\n          dist/checksums.txt",
+                      package)
         self.assertIn('gh release view "$TAG"', package)
-        self.assertIn('gh release upload "$TAG" dist/*.zip --clobber', package)
+        self.assertIn('gh release upload "$TAG" dist/*.zip dist/checksums.txt --clobber',
+                      package)
+
+    def test_the_package_workflow_hashes_the_zip_before_uploading_it(self):
+        package = read(".github", "workflows", "package.yml")
+        self.assertIn("python release/release_tools.py checksums --out dist/checksums.txt",
+                      package)
+        hashed = package.index("release_tools.py checksums")
+        self.assertLess(hashed, package.index("upload-artifact"))
+        self.assertLess(hashed, package.index("gh release upload"))
 
     def test_the_release_pipeline_calls_the_package_job(self):
         jobs = workflow_jobs(read(".github", "workflows", "release.yml"))
@@ -966,6 +993,13 @@ class DependencyChannelTests(unittest.TestCase):
         self.assertIn("COPY requirements.txt", text)
         self.assertIn("-r requirements.txt", text)
         self.assertNotIn("no pip dependencies", text)
+
+    def test_the_docker_image_carries_the_pricing_snapshot(self):
+        # wb_pricing 从 app 的上级目录读项目根布局的快照，镜像里要跟着复制。
+        text = read("Dockerfile")
+        self.assertIn("COPY pricing/ ./pricing/", text)
+        self.assertLess(text.index("COPY app/ ./app/"),
+                        text.index("COPY pricing/ ./pricing/"))
 
     def test_the_package_job_fetches_the_wheels_and_checks_the_imports(self):
         package = read(".github", "workflows", "package.yml")

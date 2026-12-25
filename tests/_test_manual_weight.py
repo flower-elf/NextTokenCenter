@@ -16,12 +16,14 @@ Run with the current interpreter (python tests/run_all.py weight).
 """
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_accounts
 
@@ -88,6 +90,7 @@ class AccountWeightFieldTests(unittest.TestCase):
 class SetWeightTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.mkdtemp(prefix="weight-set-")
+        self.addCleanup(shutil.rmtree, self.directory, True)
         self.pool = wb_accounts.AccountPool(self.directory, log=lambda _m: None)
         self.pool.accounts = [make_account("s-a", weight=1), make_account("s-b", weight=2)]
 
@@ -106,7 +109,7 @@ class SetWeightTests(unittest.TestCase):
 
 class PickWeightedFirstTests(unittest.TestCase):
     def _pool(self, accounts, window=0):
-        directory = tempfile.mkdtemp(prefix="weight-pool-")
+        directory = temp_dir("weight-pool-")
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
         if window:

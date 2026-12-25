@@ -16,8 +16,8 @@
 ## 出站形态照抄官方 CLI
 
 端点、请求体、轮询节奏（5 秒）与整体上限（600 秒）都来自
-WorkBuddy 官方 CLI 的 `ImageService` / `VideoService`，取证记录见 `docs/VIDEO_GEN.md`
-与 dsh-connect-workbuddy 的同名文档。两处没照抄：一是 `watermark`，官方 CLI 写
+WorkBuddy 官方 CLI 的 `ImageService` / `VideoService`，与 dsh-connect-workbuddy
+的取证结论一致。两处没照抄：一是 `watermark`，官方 CLI 写
 `true`，本网关固定 `false`（画面不带"AI生成"字样，且不对调用方开放这个开关）；
 二是**输入图的形态**：那边接受
 本地路径，这里只接受 data URL 与公网 http(s)——网关面对任意 API 客户端，
@@ -27,9 +27,11 @@ WorkBuddy 官方 CLI 的 `ImageService` / `VideoService`，取证记录见 `docs
 
 `urllib` 默认跟随 3xx。对一个由客户端控制的 URL 来说，"跟随重定向"是 SSRF 的标准
 绕过方式：公网 URL 302 到 `http://127.0.0.1:8788/accounts` 就绕过了前一道公网地址
-校验。所以这里用一个禁掉重定向的 opener，并且**逐跳校验解析出来的每个 IP**。
+校验。所以这里不跟随 3xx，直接建连接：DNS 只解析一次，把校验通过的 IP 交给
+socket；`Host` 头与 TLS 的 `server_hostname` 仍用原主机名。
 """
 import base64
+import http.client
 import ipaddress
 import json
 import os
@@ -227,10 +229,13 @@ def fetch_bytes(account, url, timeout=IMAGE_TIMEOUT_SECONDS):
 
     与 `download_video` 的区别：不落盘。生图产物的签名 URL 只有 24 小时，转成
     base64 交给客户端由它自己保管，比在网关临时目录里留一份更省事。
+    返回前按文件头校验图片：上游的 200 错误页不能当成图片发给客户端。
     """
     request = urllib.request.Request(url, method="GET")
+    content_type = ""
     try:
         with wb_accounts.urlopen(request, timeout=timeout, proxy=account.proxy) as response:
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             data = response.read()
     except urllib.error.HTTPError as exc:
         raise wb_media.MediaError(
@@ -239,18 +244,27 @@ def fetch_bytes(account, url, timeout=IMAGE_TIMEOUT_SECONDS):
         raise wb_media.MediaError("UPSTREAM", "读取产物失败：%s" % (exc,))
     if not data:
         raise wb_media.MediaError("EMPTY_RESULT", "产物是空的：%s" % url)
+    # Content-Type 实测常为空或 application/octet-stream，以文件头为准。
+    if sniff_image_mime(data, fallback=None) is None:
+        raise wb_media.MediaError(
+            "UPSTREAM", "读取到的不是图片（Content-Type %s）：%s"
+            % (content_type or "未知", url))
     return data
 
 
-def download_video(account, url, dest_dir, index=0, timeout=VIDEO_DOWNLOAD_TIMEOUT_SECONDS):
+def download_video(account, url, dest_dir, index=0, task_id="",
+                   timeout=VIDEO_DOWNLOAD_TIMEOUT_SECONDS):
     """把一条产物 URL 落成 `.mp4`，返回绝对路径。
 
     产物是 COS 签名 URL，不需要 Authorization；但走同一个 `urlopen()` 是为了
-    继承该账号的代理配置（有些部署必须经代理才出网）。
+    继承该账号的代理配置（有些部署必须经代理才出网）。文件名带任务 id：
+    只按时间戳命名时，同一秒完成的两个任务会互相覆盖。
     """
     request = urllib.request.Request(url, method="GET")
+    content_type = ""
     try:
         with wb_accounts.urlopen(request, timeout=timeout, proxy=account.proxy) as response:
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             data = response.read()
     except urllib.error.HTTPError as exc:
         raise wb_media.MediaError(
@@ -259,15 +273,20 @@ def download_video(account, url, dest_dir, index=0, timeout=VIDEO_DOWNLOAD_TIMEO
         raise wb_media.MediaError("UPSTREAM", "下载产物失败：%s" % (exc,))
     if not data:
         raise wb_media.MediaError("EMPTY_RESULT", "下载到的产物是空的：%s" % url)
+    # Content-Type 实测常为空或 application/octet-stream，以文件头为准。
+    if len(data) < 12 or data[4:8] != b"ftyp":
+        raise wb_media.MediaError(
+            "UPSTREAM", "下载到的不是 mp4（Content-Type %s，缺少 ftyp 文件头）：%s"
+            % (content_type or "未知", url))
     os.makedirs(dest_dir, exist_ok=True)
-    path = os.path.join(dest_dir, "video-%s-%d.mp4" % (_safe_stamp(), int(index)))
+    path = os.path.join(dest_dir, "video-%s-%d.mp4" % (_safe_token(task_id), int(index)))
     with open(path, "wb") as handle:
         handle.write(data)
     return path
 
 
-def _safe_stamp():
-    return re.sub(r"[^0-9A-Za-z-]+", "-", time.strftime("%Y%m%d-%H%M%S"))
+def _safe_token(value):
+    return re.sub(r"[^0-9A-Za-z_-]+", "-", str(value or ""))[:48] or "task"
 
 
 # ---------------------------------------------------------------- 输入图
@@ -352,11 +371,14 @@ def upload_reference_file(account, data, filename, timeout=UPLOAD_TIMEOUT_SECOND
 
 
 def assert_public_url(url, label="输入图"):
-    """校验一个 http(s) URL 指向公网地址；不合法就抛 INVALID_ARGS。
+    """校验一个 http(s) URL 指向公网地址；返回解析出来的地址列表。
 
     防的是 SSRF：网关可能监听在 LAN 上（`start-wb-proxy-lan.bat`），一个
     `image: "http://192.168.1.10:8080/admin"` 就能拿它当内网扫描器；
     `http://127.0.0.1:8788/accounts` 更直接——自己打自己。
+
+    返回的地址必须**原样**用于建连接：再解析一次会给 DNS rebinding 留下把
+    校验时的公网地址换成内网地址的窗口。
 
     `label` 只影响报错文案。参考视频/音频走同一个判据，但把它们说成"输入图"
     会让调用方查错地方——传了本地 mp4 收到"输入图 URL 只支持 http/https"，
@@ -386,18 +408,52 @@ def assert_public_url(url, label="输入图"):
             raise wb_media.MediaError(
                 "INVALID_ARGS",
                 "%s URL 指向非公网地址 %s，已拒绝（防 SSRF）：%s" % (label, address, url))
+    return infos
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """禁掉 3xx 跟随：跟随重定向是 SSRF 的标准绕过方式。"""
+def _connect_addresses(addresses, timeout):
+    """按给定的地址列表逐个连接，连上就返回 socket；不再解析主机名。"""
+    last_error = None
+    for info in addresses:
+        family, socktype, proto, _canonname, sockaddr = info
+        sock = socket.socket(family, socktype or socket.SOCK_STREAM, proto or 0)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+    raise last_error or OSError("没有可用的地址")
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """连到已校验的 IP，`Host` 头仍用原主机名。"""
+
+    def __init__(self, host, port, addresses, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._addresses = addresses
+
+    def connect(self):
+        self.sock = _connect_addresses(self._addresses, self.timeout)
 
 
-def _no_redirect_opener():
-    opener = urllib.request.build_opener(_NoRedirect)
-    return opener
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """连到已校验的 IP，TLS 的 `server_hostname` 仍用原主机名。"""
+
+    def __init__(self, host, port, addresses, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._addresses = addresses
+
+    def connect(self):
+        raw = _connect_addresses(self._addresses, self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def _connection_for(parsed, addresses, timeout):
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    cls = _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
+    return cls(parsed.hostname, port, addresses, timeout)
 
 
 _MIME_BY_EXTENSION = {
@@ -406,12 +462,8 @@ _MIME_BY_EXTENSION = {
 }
 
 
-def sniff_image_mime(data, fallback="image/png"):
-    """按魔数嗅探图片类型，照抄官方 CLI 的 detectMimeTypeFromBase64。
-
-    认不出来时兜底 png：宁可让上游按 png 试一次，也不要因为一个没见过的头
-    拒掉用户给的图。
-    """
+def _known_image_mime(data):
+    """按魔数认出图片类型；认不出时返回 None。"""
     if len(data) >= 4 and data[0] == 0x89 and data[1] == 0x50 \
             and data[2] == 0x4E and data[3] == 0x47:
         return "image/png"
@@ -423,7 +475,16 @@ def sniff_image_mime(data, fallback="image/png"):
         return "image/webp"
     if len(data) >= 2 and data[:2] == b"BM":
         return "image/bmp"
-    return fallback
+    return None
+
+
+def sniff_image_mime(data, fallback="image/png"):
+    """按魔数嗅探图片类型，照抄官方 CLI 的 detectMimeTypeFromBase64。
+
+    认不出来时返回 `fallback`。调用方要判断"到底是不是图片"时传
+    `fallback=None`，让认不出和认出图片区分开。
+    """
+    return _known_image_mime(data) or fallback
 
 
 def _mime_for_url(url):
@@ -435,41 +496,49 @@ def _mime_for_url(url):
 
 
 def _read_input_image(url, timeout=INPUT_IMAGE_TIMEOUT_SECONDS):
-    """下载客户端给的输入图，返回 (bytes, 声明的 content-type)。"""
-    assert_public_url(url)
-    request = urllib.request.Request(url, method="GET")
+    """下载客户端给的输入图，返回 (bytes, 声明的 content-type)。
+
+    先解析并校验地址，再把同一批地址交给连接：连接阶段不再解析主机名，
+    3xx 不跟随而直接拒绝。
+    """
+    parsed = urllib.parse.urlsplit(url)
+    addresses = assert_public_url(url)
+    connection = _connection_for(parsed, addresses, timeout)
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
     try:
-        with _no_redirect_opener().open(request, timeout=timeout) as response:
-            status = getattr(response, "status", 200)
-            if status >= 300:
-                raise wb_media.MediaError(
-                    "INVALID_ARGS",
-                    "输入图 URL 返回了重定向或错误（HTTP %d），已拒绝跟随：%s" % (status, url))
-            # 先看 Content-Length 再读，省得为一个明显超限的地址把内存打满。
-            declared = response.headers.get("Content-Length")
-            if declared is not None:
-                try:
-                    if int(declared) > _INPUT_READ_CEILING:
-                        raise wb_media.MediaError(
-                            "INVALID_ARGS",
-                            "输入图 %.1f MB，超过 %.0f MB 上限"
-                            % (int(declared) / 1048576.0,
-                               wb_media.MAX_INPUT_IMAGE_BYTES / 1048576.0))
-                except ValueError:
-                    pass
-            data = response.read(_INPUT_READ_CEILING + 1)
-            content_type = response.headers.get("Content-Type")
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
+        connection.request("GET", target,
+                           headers={"Accept": "*/*", "Connection": "close"})
+        response = connection.getresponse()
+        status = response.status
+        if 300 <= status < 400:
             raise wb_media.MediaError(
-                "INVALID_ARGS", "输入图 URL 返回重定向（HTTP %d），已拒绝跟随：%s"
-                % (exc.code, url))
-        raise wb_media.MediaError(
-            "INVALID_ARGS", "下载输入图失败（HTTP %d）：%s" % (exc.code, url))
+                "INVALID_ARGS",
+                "输入图 URL 返回重定向（HTTP %d），已拒绝跟随：%s" % (status, url))
+        if status >= 400:
+            raise wb_media.MediaError(
+                "INVALID_ARGS", "下载输入图失败（HTTP %d）：%s" % (status, url))
+        # 先看 Content-Length 再读，省得为一个明显超限的地址把内存打满。
+        declared = response.getheader("Content-Length")
+        if declared is not None:
+            try:
+                if int(declared) > _INPUT_READ_CEILING:
+                    raise wb_media.MediaError(
+                        "INVALID_ARGS",
+                        "输入图 %.1f MB，超过 %.0f MB 上限"
+                        % (int(declared) / 1048576.0,
+                           wb_media.MAX_INPUT_IMAGE_BYTES / 1048576.0))
+            except ValueError:
+                pass
+        data = response.read(_INPUT_READ_CEILING + 1)
+        content_type = response.getheader("Content-Type")
     except wb_media.MediaError:
         raise
     except Exception as exc:
         raise wb_media.MediaError("INVALID_ARGS", "下载输入图失败：%s" % (exc,))
+    finally:
+        connection.close()
     return data, content_type
 
 

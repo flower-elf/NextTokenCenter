@@ -8,21 +8,22 @@ import uuid
 
 # 国际版 5.8.4 桌面客户端抓包。UA 末段 CLI/2.161.0 是内置 CLI 的版本，与桌面端版本无关。
 DESKTOP_VERSION_INTL = "5.8.4"
-# 对话请求由客户端内置 CLI 子进程发出（sidecar-manager.js）：UA 的 platform 段取固定值
-# CLIENT_INFO_IDE_TYPE=WorkBuddy，application 段取 product.json 的 applicationName。
-# Electron 主进程的 msg-center / conversations 走另一条链路，UA 不同，不能照抄。
+# 对话请求由客户端内置 CLI 子进程发出：UA 的 platform 段取固定值 CLIENT_INFO_IDE_TYPE，
+# application 段取 product.json 的 applicationName。Electron 主进程走另一条链路，UA 不同。
 DESKTOP_UA_INTL = "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0"
-# 国内版 5.9.3 的 productName 与 applicationName 都是 WorkBuddy，UA 首两段同名；
-# 内置 CLI 2.165.0 由 cli/package.json 的 version 给出。
-DESKTOP_VERSION_CN = "5.9.3"
-DESKTOP_UA_CN = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
+# 国内版 5.13.2 的 productName 与 applicationName 都是 WorkBuddy，内置 CLI 为 2.185.0。
+DESKTOP_VERSION_CN = "5.13.2"
+DESKTOP_UA_CN = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
 
 # 独立 CodeBuddy CLI 的最新版本，取自 npm 包 @tencent-ai/codebuddy-code。
-DEFAULT_IDE_VERSION = "2.180.0"
+DEFAULT_IDE_VERSION = "2.191.9"
 # CodeBuddy 插件在标准 VS Code 宿主里的身份：X-IDE-Version 取 vscode.version，
-# X-Product-Version 与 UA 次段取插件 package.json 的 version。
-DEFAULT_VSCODE_VERSION = "1.145.1"
-DEFAULT_VSCODE_PLUGIN_VERSION = "4.12.39997873"
+# X-Product-Version 取插件 package.json 的 version。
+DEFAULT_VSCODE_VERSION = "1.151.1"
+DEFAULT_VSCODE_PLUGIN_VERSION = "5.1.46889733"
+# 插件内置 agent-harness 的版本；模型请求的 UA 末段带 Agent/CBC/<版本>。
+DEFAULT_VSCODE_HARNESS_VERSION = (
+    "0.2.0-snapshot-4575579a54041c096d63fc330e6554d271dacc5a")
 
 PRODUCT_DESKTOP = "workbuddy"
 PRODUCT_VSCODE = "vscode"
@@ -145,15 +146,45 @@ def trace_headers():
 
 
 def identity_user_agent(realm, product):
-    """对话与登录共用的 User-Agent：官方客户端两处由同一套 client info 拼出，值相同。"""
+    """对话请求的 User-Agent；插件经 agent-harness 发模型请求，末段带 Agent/CBC。"""
     product = normalize_product(product)
     is_cn = realm == "cn"
     if product == PRODUCT_DESKTOP:
         return DESKTOP_UA_CN if is_cn else DESKTOP_UA_INTL
     if product == PRODUCT_VSCODE:
+        return "VSCode/%s CodeBuddy/%s Agent/CBC/%s" % (
+            DEFAULT_VSCODE_VERSION, DEFAULT_VSCODE_PLUGIN_VERSION,
+            DEFAULT_VSCODE_HARNESS_VERSION)
+    return "CLI/%s CodeBuddy/%s" % (DEFAULT_IDE_VERSION, DEFAULT_IDE_VERSION)
+
+
+def rest_user_agent(realm, product):
+    """插件与 CLI 的登录、刷新和账号查询请求的 User-Agent。"""
+    product = normalize_product(product)
+    if product == PRODUCT_VSCODE:
         return "VSCode/%s CodeBuddy/%s" % (
             DEFAULT_VSCODE_VERSION, DEFAULT_VSCODE_PLUGIN_VERSION)
-    return "CLI/%s CodeBuddy/%s" % (DEFAULT_IDE_VERSION, DEFAULT_IDE_VERSION)
+    return identity_user_agent(realm, product)
+
+
+def _cli_auth_user_agent():
+    version = DEFAULT_IDE_VERSION
+    return "CLI/%s CodeBuddy/%s CLI/%s" % (version, version, version)
+
+
+def login_user_agent(realm, product, method="POST"):
+    """auth/state 与 auth/token 的 User-Agent；CLI 的 auth/token 会重复 CLI 段。"""
+    if normalize_product(product) == PRODUCT_CLI and \
+            str(method).upper() == "GET":
+        return _cli_auth_user_agent()
+    return rest_user_agent(realm, product)
+
+
+def refresh_user_agent(realm, product):
+    """刷新请求的 User-Agent；CLI 刷新同样重复 CLI 段。"""
+    if normalize_product(product) == PRODUCT_CLI:
+        return _cli_auth_user_agent()
+    return rest_user_agent(realm, product)
 
 
 def login_trace_headers():
@@ -200,12 +231,18 @@ def refresh_client_headers(product, realm, uid, domain,
             "X-IDE-Version": DEFAULT_VSCODE_VERSION,
             "X-Product-Version": DEFAULT_VSCODE_PLUGIN_VERSION,
             "X-Env-ID": "production",
+            "X-Request-Trace-Id": new_conversation_id(),
         })
     else:
         headers.update({
             "X-IDE-Type": "CLI",
             "X-IDE-Name": "CLI",
             "X-IDE-Version": DEFAULT_IDE_VERSION,
+            "X-Client-Version": DEFAULT_IDE_VERSION,
+            "X-Client-Platform": "windows",
+            "X-Client-Product": "CodeBuddy",
+            "X-Requested-With": "XMLHttpRequest",
+            "X-Request-ID": new_message_id(),
         })
     if enterprise_id:
         headers["X-Enterprise-Id"] = str(enterprise_id)
@@ -237,6 +274,9 @@ def build_identity_headers(product, realm, uid, token,
             "X-Agent-Purpose": "conversation",
             "X-Agent-Type": "main",
             "X-Agent-Runtime": "other",
+            "X-Agent-Core": "agent-cli",
+            "X-Feature-Module": "",
+            "X-Requested-With": "XMLHttpRequest",
             "X-IDE-Name": "WorkBuddy",
             "X-IDE-Type": "WorkBuddy",
             "X-IDE-Version": client_ver,
@@ -252,10 +292,14 @@ def build_identity_headers(product, realm, uid, token,
         }
         headers.update(trace_headers())
     elif product == PRODUCT_VSCODE:
-        # 插件只发 X-Agent-Intent 与 X-Agent-Type；另外两个 X-Agent 头属于桌面 CLI。
         headers = {
             "X-Agent-Intent": "craft",
+            "X-Agent-Purpose": "conversation",
             "X-Agent-Type": "main",
+            "X-Agent-Runtime": "other",
+            "X-Agent-Core": "agent-cli",
+            "X-Feature-Module": "",
+            "X-Requested-With": "XMLHttpRequest",
             "X-IDE-Type": "VSCode",
             "X-IDE-Name": "VSCode",
             "X-IDE-Version": DEFAULT_VSCODE_VERSION,
@@ -279,6 +323,12 @@ def build_identity_headers(product, realm, uid, token,
             "X-Agent-Type": "main",
             "X-Agent-Purpose": "conversation",
             "X-Agent-Runtime": "other",
+            "X-Agent-Core": "agent-cli",
+            "X-Feature-Module": "cli_local",
+            "X-Requested-With": "XMLHttpRequest",
+            "X-Client-Version": ide_version,
+            "X-Client-Platform": "windows",
+            "X-Client-Product": "CodeBuddy",
             "X-IDE-Type": "CLI",
             "X-IDE-Name": "CLI",
             "X-IDE-Version": ide_version,

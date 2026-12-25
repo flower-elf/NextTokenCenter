@@ -59,5 +59,38 @@ class MaxOutputTokensTests(unittest.TestCase):
         self.assertNotIn("max_tokens", body)
 
 
+class TextFormatTests(unittest.TestCase):
+    """Responses 的 text.format 要映射成 Chat 的 response_format。"""
+
+    def translate(self, text=None):
+        payload = {"model": "deepseek-v4.1-flash", "input": "hi"}
+        if text is not None:
+            payload["text"] = text
+        return P.responses_to_chat(payload)
+
+    def test_json_schema_is_mapped(self):
+        chat = self.translate({"format": {
+            "type": "json_schema", "name": "answer", "strict": False,
+            "schema": {"type": "object", "properties": {"a": {"type": "string"}}}}})
+        self.assertEqual(chat["response_format"], {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "strict": False,
+                            "schema": {"type": "object",
+                                       "properties": {"a": {"type": "string"}}}}})
+
+    def test_json_object_is_mapped(self):
+        chat = self.translate({"format": {"type": "json_object"}})
+        self.assertEqual(chat["response_format"], {"type": "json_object"})
+
+    def test_text_and_missing_format_add_no_field(self):
+        self.assertNotIn("response_format", self.translate())
+        self.assertNotIn("response_format", self.translate({"format": {"type": "text"}}))
+        self.assertNotIn("response_format", self.translate({"format": {}}))
+
+    def test_unknown_format_type_raises(self):
+        with self.assertRaises(ValueError):
+            self.translate({"format": {"type": "json_schema_v2"}})
+
+
 if __name__ == "__main__":
     unittest.main()

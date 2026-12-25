@@ -13,11 +13,11 @@ key 读回时都不受限制。不需要网络。
 
 import os
 import sys
-import tempfile
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-key-limits-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-key-limits-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 
@@ -62,7 +62,7 @@ class FakeRequest(object):
 
 print("[1] the allow-list round-trips through accounts/settings.json")
 
-d = tempfile.mkdtemp(prefix="wb-keymodels-")
+d = temp_dir("wb-keymodels-")
 S.set_api_keys(d, [
     {"id": "k1", "name": "DeepSeek only", "key": "key-alpha", "realm": "cn",
      "models": ["deepseek/*"]},
@@ -76,7 +76,7 @@ check("a key without the field is unrestricted", entries[1]["models"] == [], ent
 print()
 print("[2] a hand-edited settings.json may hold a comma separated string")
 
-d2 = tempfile.mkdtemp(prefix="wb-keymodels-")
+d2 = temp_dir("wb-keymodels-")
 S.save(d2, {"api_keys": [
     {"id": "k1", "name": "mixed", "key": "key-gamma",
      "models": " gpt-6-astra , deepseek/* ,, GPT-6-ASTRA "},
@@ -137,7 +137,7 @@ check("an unrestricted key sending no model still passes",
 print()
 print("[5] /settings/save keeps a stored limit when the field is absent")
 
-d3 = tempfile.mkdtemp(prefix="wb-keymodels-")
+d3 = temp_dir("wb-keymodels-")
 S.set_api_keys(d3, [{"id": "k1", "name": "limited", "key": "key-delta",
                      "realm": "cn", "models": ["deepseek/*"]}])
 with mock.patch.multiple(proxy, ACCOUNTS_DIR=d3, POOL=None, SCHEDULER=None):
@@ -171,7 +171,7 @@ with mock.patch.multiple(proxy, ACCOUNTS_DIR=d3, POOL=None, SCHEDULER=None):
 print()
 print("[6] an install that predates the field stays unrestricted")
 
-d4 = tempfile.mkdtemp(prefix="wb-keymodels-")
+d4 = temp_dir("wb-keymodels-")
 S.save(d4, {"api_key_set": True, "api_key": "key-legacy"})
 legacy = S.api_keys(d4)
 check("the legacy key reads back", len(legacy) == 1, legacy)
@@ -186,7 +186,7 @@ check("a row saved without the field is unrestricted too",
 print()
 print("[7] runtime_settings_view exposes models and round-trips when adding a new key (issue #92)")
 
-d5 = tempfile.mkdtemp(prefix="wb-keymodels-view-")
+d5 = temp_dir("wb-keymodels-view-")
 S.set_api_keys(d5, [{"id": "k1", "name": "first", "key": "key-first-secret",
                      "realm": "intl", "models": ["deepseek*"]}])
 with mock.patch.multiple(proxy, ACCOUNTS_DIR=d5, POOL=None, SCHEDULER=None):

@@ -19,7 +19,6 @@ import os
 import socket
 import ssl
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -31,7 +30,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, ROOT)
 
-from _isolated_dirs import isolated_data_dirs  # noqa: E402
+from _isolated_dirs import isolated_data_dirs, temp_dir  # noqa: E402
 
 _TMP = isolated_data_dirs("wb-upstream-pool-")
 
@@ -109,7 +108,7 @@ class FakeUpstream(object):
         self.port = self.srv.getsockname()[1]
         self.ctx = None
         if tls:
-            certdir = tempfile.mkdtemp(prefix="wbpool-cert-")
+            certdir = temp_dir("wbpool-cert-")
             cert = os.path.join(certdir, "cert.pem")
             key = os.path.join(certdir, "key.pem")
             with open(cert, "w", encoding="ascii", newline="\n") as fh:

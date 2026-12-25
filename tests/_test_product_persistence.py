@@ -8,7 +8,7 @@
 
 [5]-[7] 同时钉住出站身份：三套身份都要带会话头族（缺少时上游返回 400 / code
 11-128，`conversation id missing`），桌面端的版本 / UA / agent 头，以及 id 形态
-（带连字符的 UUIDv4 与 32 位 hex）。国内版取值来自 5.9.3 安装包，国际版来自
+（带连字符的 UUIDv4 与 32 位 hex）。国内版取值来自 5.13.2 安装包，国际版来自
 5.8.4 抓包。
 
 不联网：账号由字典构造，写入临时目录。
@@ -16,11 +16,11 @@
 import json
 import os
 import sys
-import tempfile
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-product-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-product-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
 
@@ -180,9 +180,9 @@ check("traceparent follows the W3C shape",
       and str(d.get("traceparent", "")).endswith("-01"), d.get("traceparent"))
 check("the CN desktop keeps its own version and UA",
       wb_identity.build_identity_headers("workbuddy", "cn", "u1", "tok")["X-IDE-Version"]
-      == "5.9.3" and
+      == "5.13.2" and
       wb_identity.build_identity_headers("workbuddy", "cn", "u1", "tok")["User-Agent"]
-      == "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0")
+      == "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0")
 check("the CN chat endpoint is the CN product endpoint",
       wb_identity.endpoint_for("cn", "workbuddy")[0]
       == "https://www.workbuddy.cn")
@@ -205,11 +205,8 @@ print("[7] chat headers drop the feedback-only ids and keep the fingerprint shap
 conv_acc = A.Account(credential("workbuddy"))
 chat = conv_acc.headers(purpose="chat")
 check("no X-Machine-ID on the chat request", "X-Machine-ID" not in chat)
-# 官方 CLI 与插件都发 X-Model-ID：有模型才带，没有就不带。
-check("no X-Model-ID without a model", "X-Model-ID" not in chat)
-check("the chat request names the model it asks for",
-      conv_acc.headers(purpose="chat", model="glm-5.2").get("X-Model-ID")
-      == "glm-5.2")
+# 官方 CLI 与插件都把模型名放在请求体里，不再发 X-Model-ID。
+check("no X-Model-ID on a chat request", "X-Model-ID" not in chat)
 check("no X-Session-ID on the chat request", "X-Session-ID" not in chat)
 check("the billing headers carry no conversation family",
       "X-Conversation-ID" not in conv_acc.headers(purpose="billing"))
@@ -239,9 +236,9 @@ check("the billing session id is per account",
       != sess_acc_b.headers(purpose="billing").get("X-Session-ID"),
       sess_acc_a.headers(purpose="billing").get("X-Session-ID"))
 # 头名写法照官方客户端：安全头常量是小写 x-codebuddy-request，XHR 配置是
-# 首字母大写的 X-Requested-With（官方 2.165.0 CLI 与 5.9.3 桌面端）。
+# 首字母大写的 X-Requested-With（官方 2.191.9 CLI 与 5.13.2 桌面端）。
 billing = sess_acc_a.headers(purpose="billing")
-# 官方 5.9.3 桌面端与 2.165.0 CLI 都不发 X-Machine-ID，计费请求也不发。
+# 官方 5.13.2 桌面端与 2.191.9 CLI 都不发 X-Machine-ID，计费请求也不发。
 check("the billing headers carry no X-Machine-ID",
       "X-Machine-ID" not in billing)
 check("the security header keeps the lowercase spelling",

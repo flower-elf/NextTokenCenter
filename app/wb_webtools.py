@@ -347,8 +347,47 @@ def _is_textual_content_type(ctype):
     return main.endswith("+json") or main.endswith("+xml")
 
 
+_STRIP_ELEMENTS = ("script", "style", "noscript")
+
+
+def _strip_block_elements(text):
+    """去掉 script/style/noscript 整段，返回用空格分隔的剩余文本。
+
+    `.*?</\\1>` 在大量未闭合开始标签上会退化成平方级：每个起点都要扫到串尾，正文上限
+    4 MiB 时足以卡住处理线程。这里改成线性扫描；未闭合时丢弃到结尾，与浏览器一致。
+    """
+    if not text:
+        return ""
+    lower = text.lower()
+    out = []
+    pos = 0
+    while True:
+        found = -1
+        found_tag = ""
+        for tag in _STRIP_ELEMENTS:
+            at = lower.find("<" + tag, pos)
+            if at != -1 and (found == -1 or at < found):
+                found, found_tag = at, tag
+        if found == -1:
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos:found])
+        open_end = text.find(">", found)
+        if open_end == -1:
+            # 开始标签没有闭合的 >，后面不可能再出现完整标签，按普通文本保留。
+            out.append(text[found:])
+            return "".join(out)
+        closing = "</" + found_tag + ">"
+        close = lower.find(closing, open_end + 1)
+        if close == -1:
+            # 未闭合：余下内容都属于该元素，直接丢弃。
+            return "".join(out)
+        out.append(" ")
+        pos = close + len(closing)
+
+
 def _strip_tags(text):
-    text = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", text or "")
+    text = _strip_block_elements(text or "")
     text = re.sub(r"(?is)<br\s*/?>", chr(10), text)
     text = re.sub(r"(?is)</(p|div|li|tr|h[1-6])>", chr(10), text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
@@ -895,6 +934,16 @@ def max_rounds():
 
 
 MAX_WEB_ROUNDS = max_rounds()
+
+
+def round_limit_hard():
+    """follow-up 循环的绝对轮次上限。
+
+    MAX_WEB_ROUNDS 之后的下一轮收回工具；模型不配合时由调用方在收回工具后再命中
+    内部调用时终止。这里再留一轮余量，循环不依赖模型行为也能结束。
+    """
+    return MAX_WEB_ROUNDS + 1
+
 
 def search(query, num_results=5):
     """多引擎搜索；模型只会看到成功的结果或一句明确的失败。"""

@@ -8,7 +8,6 @@ import json
 import os
 import threading
 import time
-import urllib.error
 
 import wb_accounts
 import wb_catalog

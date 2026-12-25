@@ -6,8 +6,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -15,6 +16,8 @@ APP = os.path.join(ROOT, "app")      # 网关模块所在目录
 JS_DIR = os.path.join(HERE, "javascript")
 TAIL_LINES = 25
 DEFAULT_TIMEOUT = 300
+# 等待片段：Windows 上的无限或长时等待收不到 Ctrl+C，按短片段轮询才能立刻中断。
+POLL_SECONDS = 0.2
 
 # 套件中断原因的首选行：traceback 的末行是真正的异常，日志两端都算候选。
 ERROR_HINTS = re.compile(
@@ -41,6 +44,11 @@ def _force_utf8_output():
 
 
 _force_utf8_output()
+
+# Windows 的 Ctrl+Break 默认直接终止进程，清理步骤没有机会运行；
+# 转成 KeyboardInterrupt，让两种中断键走同一条路径。
+if os.name == "nt" and hasattr(signal, "SIGBREAK"):
+    signal.signal(signal.SIGBREAK, signal.default_int_handler)
 
 
 def suites(pattern):
@@ -90,6 +98,46 @@ def start_kwargs():
     return {"start_new_session": True}
 
 
+# 正在跑的套件进程。各套件独占进程组，收不到本进程的 Ctrl+C，中断时要逐个结束。
+_LIVE = {}
+_LIVE_LOCK = threading.Lock()
+_STOPPING = threading.Event()
+
+
+def register_live(proc):
+    with _LIVE_LOCK:
+        _LIVE[proc.pid] = proc
+
+
+def unregister_live(proc):
+    with _LIVE_LOCK:
+        _LIVE.pop(proc.pid, None)
+
+
+def stop_live():
+    """结束全部在跑的套件进程树。"""
+    with _LIVE_LOCK:
+        procs = list(_LIVE.values())
+    for proc in procs:
+        kill_tree(proc)
+
+
+def wait_for_exit(proc, timeout):
+    """按短片段等待进程退出，返回退出码；超时返回 None。
+
+    Popen.wait(timeout) 会一直睡到超时，期间的 Ctrl+C 要等它返回才生效。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return proc.wait(timeout=min(POLL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def kill_tree(proc):
     """结束套件及其启动的全部进程。
 
@@ -130,12 +178,22 @@ def run_one(name, env, timeout, logs_dir):
             proc = subprocess.Popen(command(name), cwd=ROOT, env=env,
                                     stdout=sink, stderr=subprocess.STDOUT,
                                     **start_kwargs())
+            register_live(proc)
             try:
-                code = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                kill_tree(proc)
-                code = -1
+                if _STOPPING.is_set():
+                    # 中断之后才启动的套件：立刻收掉，免得它跑满超时。
+                    kill_tree(proc)
+                try:
+                    code = wait_for_exit(proc, timeout)
+                except KeyboardInterrupt:
+                    kill_tree(proc)
+                    raise
+                if code is None:
+                    timed_out = True
+                    kill_tree(proc)
+                    code = -1
+            finally:
+                unregister_live(proc)
         lines = read_lines(log_path)
         kept = None
         if logs_dir:
@@ -243,17 +301,42 @@ def main(argv):
                     print("        " + line)
 
     started = time.time()
+    interrupted = False
     if args.jobs > 1:
         # 各套件是独立进程，且已先做成互不依赖：各自临时目录、备用端口，
         # 因此可以并行。按完成顺序汇报，整轮跑一分钟也不会毫无输出。
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futures = [pool.submit(run_one, name, env, args.timeout, logs_dir)
-                       for name in todo]
-            for future in as_completed(futures):
-                report(future.result())
+        pool = ThreadPoolExecutor(max_workers=args.jobs)
+        futures = [pool.submit(run_one, name, env, args.timeout, logs_dir)
+                   for name in todo]
+        try:
+            pending = set(futures)
+            # 按短片段轮询等待：无超时的等待收不到 Ctrl+C，中断要等到套件结束。
+            while pending:
+                done, pending = wait(pending, timeout=POLL_SECONDS,
+                                     return_when=FIRST_COMPLETED)
+                for future in done:
+                    report(future.result())
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\n  interrupted: stopping running suites")
+            # 先拦下还没启动的套件，再结束已经在跑的进程树。
+            _STOPPING.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            stop_live()
+            for future in futures:
+                future.cancel()
+        else:
+            pool.shutdown(wait=True)
     else:
         for name in todo:
-            report(run_one(name, env, args.timeout, logs_dir))
+            try:
+                report(run_one(name, env, args.timeout, logs_dir))
+            except KeyboardInterrupt:
+                interrupted = True
+                print("\n  interrupted: stopping running suites")
+                _STOPPING.set()
+                stop_live()
+                break
     total = time.time() - started
 
     print("")
@@ -264,6 +347,9 @@ def main(argv):
     print("  %d passed, %d failed, %d skipped  (%s)"
           % (len(passed), len(failed), len(skipped), ROOT))
     print("  total %.1fs with --jobs %d" % (total, args.jobs))
+    if interrupted:
+        print("  interrupted by the user; suites that had not started were cancelled")
+        return 130
     if failed:
         print("  failed: %s" % ", ".join(failed))
         return 1

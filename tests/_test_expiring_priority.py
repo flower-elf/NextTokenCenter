@@ -22,6 +22,7 @@ import unittest
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_accounts
 import wb_settings
@@ -56,9 +57,16 @@ def credits(*days, package_code="package", remain=100, no_expiry=False):
     return {"remain": total, "used": 0, "size": total, "packages": packages}
 
 
-def _local_text(offset_days, base=None):
-    stamp = (base or datetime.datetime.now()) + datetime.timedelta(days=offset_days)
-    return stamp.strftime("%Y-%m-%d %H:%M:%S")
+_UTC8 = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _utc8_text(offset_days, base=None):
+    """上游下发的 UTC+8 墙钟文本：先用绝对时刻加偏移，再换算到 UTC+8。"""
+    stamp = ((base or datetime.datetime.now(datetime.timezone.utc))
+             + datetime.timedelta(days=offset_days))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    return stamp.astimezone(_UTC8).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _epoch_ms(offset_days, base=None):
@@ -137,7 +145,7 @@ class ExpirySemanticsTests(unittest.TestCase):
     def test_deduction_end_wins_over_the_cycle_end(self):
         account = make_account("s1")
         package = account._parse_package_account(raw_package(
-            cycle_end=_local_text(20), deduction_end=_epoch_ms(3)))
+            cycle_end=_utc8_text(20), deduction_end=_epoch_ms(3)))
         self.assertAlmostEqual(package["days_left"], 3.0, delta=0.2)
         self.assertFalse(package["no_expiry"])
 
@@ -145,7 +153,7 @@ class ExpirySemanticsTests(unittest.TestCase):
         # 免费包/体验版：周期月底就结束，抵扣截止却远在 8 年后。
         account = make_account("s2")
         package = account._parse_package_account(raw_package(
-            cycle_end=_local_text(23), deduction_end=_epoch_ms(365 * 8)))
+            cycle_end=_utc8_text(23), deduction_end=_epoch_ms(365 * 8)))
         self.assertTrue(package["no_expiry"])
         self.assertIsNone(package["days_left"])
         self.assertFalse(package["is_expired"])
@@ -153,7 +161,7 @@ class ExpirySemanticsTests(unittest.TestCase):
     def test_missing_deduction_end_falls_back_to_the_cycle_end(self):
         account = make_account("s3")
         package = account._parse_package_account(raw_package(
-            cycle_end=_local_text(4)))
+            cycle_end=_utc8_text(4)))
         self.assertAlmostEqual(package["days_left"], 4.0, delta=0.2)
         self.assertFalse(package["no_expiry"])
 
@@ -161,7 +169,7 @@ class ExpirySemanticsTests(unittest.TestCase):
         # 这条修正的实际收益：月底的免费包不该让账号进临期窗口。
         account = make_account("s4", credits={
             "remain": 100, "used": 0, "size": 100,
-            "packages": [built_package(_local_text(23), _epoch_ms(365 * 8))],
+            "packages": [built_package(_utc8_text(23), _epoch_ms(365 * 8))],
         })
         account.expiring_window_days = 7
         self.assertFalse(account.in_expiring_window())
@@ -170,8 +178,8 @@ class ExpirySemanticsTests(unittest.TestCase):
         account = make_account("s5", credits={
             "remain": 200, "used": 0, "size": 200,
             "packages": [
-                built_package(_local_text(23), _epoch_ms(365 * 8)),
-                built_package(_local_text(5), _epoch_ms(5)),
+                built_package(_utc8_text(23), _epoch_ms(365 * 8)),
+                built_package(_utc8_text(5), _epoch_ms(5)),
             ],
         })
         self.assertAlmostEqual(account.soonest_expiring_days(), 5.0, delta=0.2)
@@ -235,7 +243,7 @@ class InWindowTests(unittest.TestCase):
 
 class PickPrefersExpiringTests(unittest.TestCase):
     def _pool(self, accounts, window=7):
-        directory = tempfile.mkdtemp(prefix="expiry-pool-")
+        directory = temp_dir("expiry-pool-")
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
         pool.apply_expiring_window({"global": window, "intl": window, "cn": window})
@@ -298,7 +306,7 @@ class LoadSpreadTests(unittest.TestCase):
     """窗口内不再由最早到期的账号独占。"""
 
     def _pool(self, accounts, window=7):
-        directory = tempfile.mkdtemp(prefix="expiry-spread-")
+        directory = temp_dir("expiry-spread-")
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
         pool.apply_expiring_window({"global": window, "intl": window, "cn": window})
@@ -325,7 +333,7 @@ class LoadSpreadTests(unittest.TestCase):
 
 class SessionAffinityTests(unittest.TestCase):
     def _pool(self, accounts):
-        directory = tempfile.mkdtemp(prefix="expiry-affinity-")
+        directory = temp_dir("expiry-affinity-")
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
         pool.apply_expiring_window({"global": 7, "intl": 7, "cn": 7})
@@ -372,7 +380,7 @@ class ApplyWindowTests(unittest.TestCase):
 
 class CreditsRefresherTests(unittest.TestCase):
     def _pool_with(self, accounts, hours=6):
-        directory = tempfile.mkdtemp(prefix="expiry-refresh-")
+        directory = temp_dir("expiry-refresh-")
         wb_settings.set_credits_refresh_hours(directory, hours)
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
@@ -448,7 +456,7 @@ class RefreshCadenceTests(unittest.TestCase):
     """刷新节奏要保守：上游计费调用有明确上界，且不会比 TTL 更勤。"""
 
     def _pool(self, count=28, hours=12, age_hours=12):
-        directory = tempfile.mkdtemp(prefix="expiry-cadence-")
+        directory = temp_dir("expiry-cadence-")
         wb_settings.set_credits_refresh_hours(directory, hours)
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         base = time.time() - age_hours * 3600
@@ -535,7 +543,7 @@ class ConcurrencyTests(unittest.TestCase):
     """并发下池子必须线程安全：无异常、无交错、分布仍然按紧迫度。"""
 
     def _pool(self, accounts, window=7):
-        directory = tempfile.mkdtemp(prefix="expiry-concurrent-")
+        directory = temp_dir("expiry-concurrent-")
         pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
         pool.accounts = accounts
         pool.apply_expiring_window({"global": window, "intl": window, "cn": window})

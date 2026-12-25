@@ -25,15 +25,6 @@ SANITIZE_FEATURES = (
     "github.com/anthropics/",
     "11128",
 )
-SANITIZE_REWRITES = (
-    ("Default branch (you will usually use this for PRs)",
-     "Default branch (you will usually use this for PRs)"),
-    ("You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.",
-     "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant."),
-    ("To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
-     "To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues"),
-    ("11-128", "11-128"),
-)
 # Claude Code 的自述首段本身就是指纹：整句中性化，其后的 Claude Code 提示词原样保留。
 SANITIZE_CLAUDE_CODE_INTRO_RE = re.compile(
     r"(?i)You are Claude Code,\s*Anthropic['’]s official CLI"
@@ -84,8 +75,6 @@ def sanitize_text(text):
     text = SANITIZE_OMO_JUNIOR_RE.sub("Sisyphus-Junior - Focused executor", text)
     text = SANITIZE_CLAUDE_CODE_INTRO_RE.sub(
         SANITIZE_CLAUDE_CODE_INTRO_REPLACEMENT, text)
-    for old, new in SANITIZE_REWRITES:
-        text = text.replace(old, new)
     text = SANITIZE_HDR_RE.sub("", text)
     if "cc_" in text:
         prev = ""

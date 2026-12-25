@@ -12,6 +12,7 @@
 # 不联网：OpenRouter 是夹具，实时目录是替身。真实目录由部署检查另外覆盖。
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,8 @@ import unittest
 import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_TMP = tempfile.mkdtemp(prefix="wb-price-auto-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-price-auto-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.environ["WB_PROXY_CATALOG_DIR"] = os.path.join(_TMP, "catalog")
@@ -62,6 +64,7 @@ class PricingTestCase(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-price-auto-case-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.accounts = os.path.join(self.dir, "accounts")
         os.makedirs(self.accounts, exist_ok=True)
         self._previous_dir = wb_pricing.data_dir()

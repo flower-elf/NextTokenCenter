@@ -134,7 +134,7 @@ REQUIRED_FILES = (
     "Lib/difflib.py", "Lib/fnmatch.py", "Lib/functools.py", "Lib/getpass.py", "Lib/gzip.py", "Lib/heapq.py",
     "Lib/ipaddress.py", "Lib/queue.py", "Lib/shutil.py", "Lib/random.py",
     "Lib/subprocess.py", "Lib/threading.py", "Lib/sqlite3/__init__.py",
-    "Lib/string.py",
+    "Lib/string.py", "Lib/traceback.py",
     "Lib/html/__init__.py", "Lib/http/__init__.py", "Lib/http/client.py",
     "Lib/email/__init__.py", "Lib/email/utils.py",
     "Lib/concurrent/__init__.py", "Lib/concurrent/futures/__init__.py",

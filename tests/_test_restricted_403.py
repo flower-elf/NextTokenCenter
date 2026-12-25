@@ -23,7 +23,9 @@ import unittest
 import urllib.error
 from unittest import mock
 
-_TMP = tempfile.mkdtemp(prefix="wb-restrict403-")
+from _isolated_dirs import temp_dir
+
+_TMP = temp_dir("wb-restrict403-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -237,7 +239,8 @@ class DispatchRequest(P.Handler):
         self.command = command
         self.request_version = "HTTP/1.1"
         self.close_connection = True
-        self.headers = email.message_from_string("Content-Type: application/json\r\n")
+        self.headers = email.message_from_string(
+            "Content-Type: application/json\r\nContent-Length: %d\r\n" % len(body))
         self.rfile = io.BytesIO(body)
         self.wfile = io.BytesIO()
         self.status = None

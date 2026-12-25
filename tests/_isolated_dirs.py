@@ -3,6 +3,13 @@ import os
 import tempfile
 
 
+def temp_dir(prefix):
+    """返回进程退出时删除的临时目录路径。"""
+    tmp = tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True)
+    atexit.register(tmp.cleanup)
+    return tmp.name
+
+
 def isolated_data_dirs(prefix):
     """返回独立的 ACCOUNTS_DIR 与 WB_PROXY_USAGE_DIR，进程退出时删除。
 

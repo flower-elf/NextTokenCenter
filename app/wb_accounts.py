@@ -211,29 +211,54 @@ def get_realm_config(realm):
 def login_headers(realm, product, method="POST"):
     """auth/state 与 auth/token 的请求头，与所选官方客户端一致。
 
-    VS Code 插件与 CLI 的 auth/state 带 X-Domain 与 X-No-*，auth/token 的 GET 只带
-    链路头与 X-No-*；三种客户端都不带 Origin/Referer/X-Requested-With。X-Device-Token
-    与 X-Device-Id-List 来自本机原生 SDK，网关没有来源，因此不发送。
+    CLI 带 X-Requested-With、X-Client-*、X-Request-ID 与 X-Product，auth/token 的 UA
+    末尾重复 CLI 段。VS Code 插件带插件身份与 X-Request-Trace-Id。桌面端 auth/state
+    带 X-Custom-Channel-Id 与 X-No-Tenant-Id。X-Device-Token 与 X-Device-Id-List 来自
+    本机原生 SDK，网关没有来源，因此不发送。
     """
     product = wb_identity.normalize_product(product)
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
-        "User-Agent": wb_identity.identity_user_agent(realm, product),
+        "User-Agent": wb_identity.login_user_agent(realm, product, method),
         # 告诉服务端不要从会话里补认证信息：官方客户端在登录请求上固定发送。
         "X-No-Authorization": "true",
         "X-No-User-Id": "true",
         "X-No-Enterprise-Id": "true",
         "X-No-Department-Info": "true",
     }
+    if product == wb_identity.PRODUCT_DESKTOP:
+        headers["X-No-Tenant-Id"] = "true"
     if method == "GET":
         headers.pop("Content-Type", None)
     headers.update(wb_identity.login_trace_headers())
-    if method != "GET" and product in (wb_identity.PRODUCT_VSCODE,
-                                        wb_identity.PRODUCT_CLI):
-        headers["X-Domain"] = wb_identity.endpoint_for(realm, product)[1]
     if product == wb_identity.PRODUCT_DESKTOP:
-        headers["X-Custom-Channel-Id"] = "unknown"
+        if method != "GET":
+            headers["X-Custom-Channel-Id"] = "unknown"
+            headers["X-Domain"] = wb_identity.endpoint_for(realm, product)[1]
+    elif product == wb_identity.PRODUCT_VSCODE:
+        headers.update({
+            "X-IDE-Type": "VSCode",
+            "X-IDE-Name": "VSCode",
+            "X-IDE-Version": wb_identity.DEFAULT_VSCODE_VERSION,
+            "X-Product-Version": wb_identity.DEFAULT_VSCODE_PLUGIN_VERSION,
+            "X-Env-ID": "production",
+            "X-Product": "SaaS",
+            "X-Request-Trace-Id": wb_identity.new_conversation_id(),
+        })
+        if method != "GET":
+            headers["X-Domain"] = wb_identity.endpoint_for(realm, product)[1]
+    else:
+        headers.update({
+            "X-Requested-With": "XMLHttpRequest",
+            "X-Client-Version": wb_identity.DEFAULT_IDE_VERSION,
+            "X-Client-Platform": "windows",
+            "X-Client-Product": "CodeBuddy",
+            "X-Request-ID": wb_identity.new_message_id(),
+            "X-Product": "SaaS",
+        })
+        if method != "GET":
+            headers["X-Domain"] = wb_identity.endpoint_for(realm, product)[1]
     return headers
 
 def _proxy_host_port(url):
@@ -347,7 +372,9 @@ def deduction_end_text(acc):
     if stamp > 1e11:
         stamp /= 1000.0
     try:
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+        # 上游其它周期字段都是 UTC+8 墙钟文本，这里按同一时区写出绝对时刻，
+        # 调用方才能统一用 parse_package_time 解析。
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(stamp + 8 * 3600))
     except (OSError, ValueError):
         return ""
 
@@ -1469,9 +1496,9 @@ class Account(object):
     def auth_headers(self):
         return wb_identity.auth_headers(self.access_token, self.is_api_key)
 
-    def headers(self, purpose="chat", model="", media_identity=None):
+    def headers(self, purpose="chat", media_identity=None):
         """组出这一轮的出站标头：chat 用途走 wb_identity，billing 用途维持轻量标头；
-        media 用途复用 chat 身份并补媒体端点特有的头；model 非空时带 X-Model-ID。
+        media 用途复用 chat 身份并补媒体端点特有的头。
 
         官方对话请求不带 X-Session-ID（只用于反馈上报），chat 也不发，避免恒定派生
         值成为网关特征；billing 带按账号派生的 X-Session-ID，一个进程冒充几十台设备，
@@ -1494,6 +1521,8 @@ class Account(object):
                 enterprise_id=self.enterprise_id,
                 tenant_id=self.enterprise_id,
             ))
+            if not headers.get("X-Feature-Module"):
+                headers.pop("X-Feature-Module", None)
             headers["Accept"] = "application/json, text/plain, */*"
             if self.enterprise_id:
                 headers["X-Enterprise-Id"] = self.enterprise_id
@@ -1551,11 +1580,8 @@ class Account(object):
             tenant_id=self.enterprise_id,
             domain=chat_domain,
         )
-        # 桌面 CLI 只发身份标头与 JSON 请求体：Origin / Referer / X-Requested-With /
-        # x-codebuddy-request 是面板 XHR 的标头，出现在模型请求上会成为网关特征。
+        # 身份头由 wb_identity 统一生成；模型名只留在请求体里。
         headers = dict(identity)
-        if model:
-            headers["X-Model-ID"] = str(model)
         device_token = self._device_token()
         if device_token:
             headers["X-Device-Token"] = device_token
@@ -1642,7 +1668,7 @@ class Account(object):
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
-            "User-Agent": wb_identity.identity_user_agent(
+            "User-Agent": wb_identity.refresh_user_agent(
                 self.realm, self.login_product),
             "X-Refresh-Token": self.refresh_token,
             "X-Auth-Refresh-Source": "plugin",
@@ -1903,8 +1929,7 @@ class Account(object):
             "reasoning_effort": "none",
         }
         req_body = proxy.build_upstream_body(body)
-        headers = self.headers(
-            "chat", model=req_body.get("model") or body["model"])
+        headers = self.headers("chat")
         data = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
         req = wb_upstream_pool.Request(url, data=data, headers=headers, method="POST")
         try:
@@ -2051,18 +2076,20 @@ class Account(object):
         days_left = None
         is_expired = False
         no_expiry = False
+        expire_at = None
         if expire_time_str:
-            try:
-                clean_time = expire_time_str.replace("T", " ")[:19]
-                end_ts = time.mktime(time.strptime(clean_time, "%Y-%m-%d %H:%M:%S"))
+            # expire_time 文本有两个来源：DeductionEndTime 由本机按 UTC+8 写出，
+            # CycleEndTime / ExpiredTime 是上游的 UTC+8 墙钟；统一按 UTC+8 解析。
+            end_ts = parse_package_time(
+                str(expire_time_str).replace("T", " ")[:19])
+            expire_at = end_ts
+            if end_ts is not None:
                 diff_sec = end_ts - time.time()
                 if diff_sec > EXPIRY_SENTINEL_DAYS * 86400.0:
                     no_expiry = True
                 else:
                     days_left = round(diff_sec / 86400.0, 1)
                     is_expired = diff_sec < 0
-            except Exception:
-                pass
 
         in_usage = bool(acc.get("InUsage"))
         if not in_usage and not is_expired and remain > 0 and used > 0:
@@ -2079,7 +2106,7 @@ class Account(object):
             "deal_name": acc.get("DealName") or "",
             "create_time": create_time,
             "startAt": parse_package_time(acc.get("CycleStartTime")),
-            "expireAt": parse_package_time(expire_time_str) if expire_time_str else None,
+            "expireAt": expire_at,
             "remain": round(remain, 2),
             "used": round(used, 2),
             "size": round(size, 2),
@@ -4322,11 +4349,19 @@ class AccountPool(object):
             acct_url = "%s%s?state=%s" % (
                 wb_identity.endpoint_for(realm, info["product"])[0],
                 LOGIN_ACCOUNT_PATH, urllib.parse.quote(state))
-            # 拉昵称是带凭据的请求：官方只去掉 X-No-Authorization，其余三个
-            # 标记头与链路头保留，也不额外补 X-User-Id / X-Domain。
+            # 账号查询是带凭据的请求：去掉 X-No-Authorization，补 Authorization、
+            # 当前端点的 X-Domain 与该请求自己的 User-Agent；标记头与链路头保留。
             acct_headers = dict(headers)
             acct_headers.pop("X-No-Authorization", None)
             acct_headers["Authorization"] = "Bearer " + token
+            acct_headers["X-Domain"] = wb_identity.endpoint_for(
+                realm, info["product"])[1]
+            acct_headers["User-Agent"] = wb_identity.rest_user_agent(
+                realm, info["product"])
+            if info["product"] == wb_identity.PRODUCT_CLI:
+                acct_headers["X-Request-ID"] = wb_identity.new_message_id()
+            elif info["product"] == wb_identity.PRODUCT_VSCODE:
+                acct_headers["X-Request-Trace-Id"] = wb_identity.new_conversation_id()
             req_acct = wb_upstream_pool.Request(acct_url, method="GET", headers=acct_headers)
             with urlopen(req_acct, timeout=15, proxy=proxy) as resp_acct:
                 profile = json.loads(resp_acct.read().decode("utf-8"))

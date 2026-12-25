@@ -533,12 +533,6 @@ def load_config(accounts_dir):
     }
 
 
-def _clean_test_model(value):
-    """空串表示用账号自己的默认模型；非法值按空串处理。"""
-    model, problem = wb_settings.parse_test_model(value)
-    return "" if problem else model
-
-
 def save_config(accounts_dir, patch):
     """保存配置；返回完整配置。非法值抛 ValueError，不静默夹回边界值。
 
@@ -3256,6 +3250,7 @@ class CodeArtsStream(object):
     wb-hub 的 `_chat_stream_response` / `aggregate_stream` 只认标准 OpenAI
     chunk（choices[].delta / finish_reason / usage）。这里把 CodeArts 的
     `text` 全文快照、`output` 终态和顶层 `delta` 都归一成标准 chunk。
+    EOF 前没见到终止信号时下发 error 帧，不合成 finish_reason 与 [DONE]。
     """
 
     def __init__(self, raw, model, acct, pool, heartbeat=None,
@@ -3268,6 +3263,8 @@ class CodeArtsStream(object):
         self._pending = b""
         self._done = False
         self._finish_sent = False
+        # 是否见过真正的终止信号；EOF 时据此判断是正常结束还是中途断流。
+        self._ended = False
         self._last_text = ""
         self._usage = None
         self._created = int(time.time())
@@ -3377,6 +3374,22 @@ class CodeArtsStream(object):
         }
         return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
 
+    def _usage_chunk(self):
+        return ("data: " + json.dumps({
+            "id": "chatcmpl-codearts",
+            "object": "chat.completion.chunk",
+            "created": self._created,
+            "model": self.model,
+            "choices": [],
+            "usage": self._usage,
+        }, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+    def _error_chunk(self, message):
+        """截断收尾：没有 choices 的 error 帧，下游各协议统一识别成上游错误。"""
+        return ("data: " + json.dumps({
+            "error": {"message": message, "type": "server_error"},
+        }, ensure_ascii=False) + "\n\n").encode("utf-8")
+
     def _text_delta(self, text):
         if text is None:
             return b""
@@ -3406,6 +3419,7 @@ class CodeArtsStream(object):
                 continue
             text = data.decode("utf-8", "replace")
             if text == "[DONE]":
+                self._ended = True
                 self._done = True
                 break
             self._raise_embedded(data)
@@ -3445,6 +3459,7 @@ class CodeArtsStream(object):
                 yield ("data: " + json.dumps(out, ensure_ascii=False) + "\n\n").encode("utf-8")
                 if choice.get("finish_reason"):
                     self._finish_sent = True
+                    self._ended = True
                 continue
             # 顶层 delta（部分 CodeArts 事件）
             delta = payload.get("delta")
@@ -3455,6 +3470,7 @@ class CodeArtsStream(object):
             if "text" in payload:
                 text_value = str(payload.get("text") or "")
                 if text_value.strip() == "[DONE]" or text_value.strip().lower() == "done":
+                    self._ended = True
                     self._done = True
                     break
                 chunk = self._text_delta(text_value)
@@ -3464,6 +3480,7 @@ class CodeArtsStream(object):
             # 终态 output 数组
             output = payload.get("output")
             if isinstance(output, list):
+                self._ended = True
                 text_out = "".join(
                     str(item.get("text") or "") for item in output
                     if isinstance(item, dict) and item.get("type") == "output_text")
@@ -3471,17 +3488,18 @@ class CodeArtsStream(object):
                 if chunk:
                     yield chunk
         self._stop_heartbeat()
+        if not self._ended:
+            # EOF 前没见到任何终止信号：这是中途断流，不合成 finish_reason 与 [DONE]，
+            # 让下游现有截断防护生效。已拿到的用量先发出去记账。
+            if self._usage:
+                yield self._usage_chunk()
+            yield self._error_chunk("upstream stream ended before the terminal event")
+            self._release()
+            return
         if not self._finish_sent:
             yield self._chunk({}, "stop")
         if self._usage:
-            yield ("data: " + json.dumps({
-                "id": "chatcmpl-codearts",
-                "object": "chat.completion.chunk",
-                "created": self._created,
-                "model": self.model,
-                "choices": [],
-                "usage": self._usage,
-            }, ensure_ascii=False) + "\n\n").encode("utf-8")
+            yield self._usage_chunk()
         yield b"data: [DONE]\n\n"
         # 上游这条会话已经结束：立刻归还名额，不等调用方 close()。
         self._release()

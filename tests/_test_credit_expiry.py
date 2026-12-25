@@ -4,6 +4,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-credit-expiry-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-credit-expiry-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -206,6 +208,80 @@ class FetchExpiryTests(unittest.TestCase):
 
         acc.credits = {"remain": 3, "packages": {"not": "a list"}}
         self.assertEqual(acc.public()["creditExpiries"], [])
+
+
+_TZ_CHILD = r'''
+import json
+import os
+import sys
+import time
+if hasattr(time, "tzset"):
+    time.tzset()
+sys.path.insert(0, %(app)r)
+from datetime import datetime, timedelta, timezone
+import wb_accounts as A
+import wb_usage as U
+
+CN = timezone(timedelta(hours=8))
+epoch = int(datetime(2027, 6, 1, 12, tzinfo=CN).timestamp())
+text = "2027-06-01 12:00:00"
+account = A.Account({"uid": "u", "accessToken": "token", "realm": "cn"})
+pack = account._parse_package_account({
+    "PackageName": "p", "CycleCapacitySize": 100,
+    "CycleCapacityRemain": 50, "CycleEndTime": text, "InUsage": True})
+pack2 = account._parse_package_account({
+    "PackageName": "p", "CycleCapacitySize": 100,
+    "CycleCapacityRemain": 50, "DeductionEndTime": epoch * 1000,
+    "InUsage": True})
+print(json.dumps({
+    "tz": time.timezone,
+    "epoch": epoch,
+    "expireAt": pack["expireAt"],
+    "days_left": pack["days_left"],
+    "days_left_expected": round((epoch - time.time()) / 86400.0, 1),
+    "is_expired": pack["is_expired"],
+    "deduction_text": pack2["expire_time"],
+    "deduction_at": pack2["expireAt"],
+    "deduction_days_left": pack2["days_left"],
+    "grant_before": U._grant_status(
+        {"expire_time": text, "remain": 1, "in_usage": True}, epoch - 3600),
+    "grant_after": U._grant_status(
+        {"expire_time": text, "remain": 1, "in_usage": True}, epoch + 3600),
+    "parse_stamp": U._parse_package_stamp(text),
+}))
+'''
+
+
+class HostTimezoneTests(unittest.TestCase):
+    """非 UTC+8 主机上，到期时刻、倒计时与状态必须仍按上游北京时间解释。"""
+
+    def test_package_times_do_not_follow_the_host_timezone(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = os.path.join(_TMP, "tz_child.py")
+        with open(script, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(_TZ_CHILD % {"app": os.path.join(root, "app")})
+        env = dict(os.environ)
+        env.update({"TZ": "UTC", "WB_USAGE_CACHE": "0",
+                    "ACCOUNTS_DIR": os.path.join(_TMP, "tz_accounts"),
+                    "WB_PROXY_USAGE_DIR": os.path.join(_TMP, "tz_usage")})
+        os.makedirs(env["ACCOUNTS_DIR"], exist_ok=True)
+        os.makedirs(env["WB_PROXY_USAGE_DIR"], exist_ok=True)
+        done = subprocess.run([sys.executable, script], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        out = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
+        # 子进程确实不是 UTC+8，否则这条用例什么也证明不了。
+        self.assertEqual(out["tz"], 0, out)
+        self.assertEqual(out["expireAt"], out["epoch"], out)
+        self.assertEqual(out["days_left"], out["days_left_expected"], out)
+        self.assertFalse(out["is_expired"], out)
+        self.assertEqual(out["deduction_text"], "2027-06-01 12:00:00", out)
+        self.assertEqual(out["deduction_at"], out["epoch"], out)
+        self.assertEqual(out["deduction_days_left"], out["days_left_expected"], out)
+        self.assertEqual(out["grant_before"], "active", out)
+        self.assertEqual(out["grant_after"], "expired", out)
+        self.assertEqual(out["parse_stamp"], out["epoch"], out)
 
 
 if __name__ == "__main__":

@@ -23,13 +23,14 @@ task id 属于提交它的那个账号，换号轮询只会得到一个 404。�
 `account`，worker 只用它。这也意味着**任务失败时不换号重试**——重试等于重新提交，
 那是再花一次钱，得由客户端自己决定。
 
-## 五种状态
+## 状态流转
 
-    queued  → running → completed
-                       ↘ failed      （轮询失败 / 上游任务失败 / 下载失败，可能已扣费）
-                       ↘ rejected    （提交阶段被 4xx 退回，没扣费；本模块不会产生，留给路由层）
-                       ↘ lost        （进程重启时还在跑：上游可能已扣费，必须能看见）
+    waiting → submitting → queued → running → completed
+                   ↘ rejected              ↘ failed
+                                           ↘ lost
 
+`waiting` 是本地排队、没花钱；`submitting` 是正在提交、已占并发位；
+`rejected` 是提交阶段失败、没扣费，可立刻重试。
 `lost` 单独存在是刻意的：只报 `failed` 的话，「钱花了没产物」就查不到原因。
 """
 import hashlib
@@ -120,6 +121,9 @@ class MediaTaskStore(object):
         self._queue = queue.Queue()
         self._tasks = {}
         self._order = []                  # 提交顺序，用于淘汰最旧
+        #: 请求线程已占住并发位、还没登记成任务的提交数。占位在锁内完成，
+        #: 所以并发 1 时两个请求线程不会同时提交。
+        self._reserved = 0
         self._threads = []
         self._started = False
         self._stopping = False
@@ -207,8 +211,9 @@ class MediaTaskStore(object):
             }
             self._tasks[task_id] = task
             self._order.append(task_id)
-            self._evict_locked()
+            evicted = self._evict_locked()
             self._persist_locked()
+        self._delete_outputs(evicted)
         self._queue.put(task_id)
         if self.autostart:
             self.ensure_worker()
@@ -222,8 +227,14 @@ class MediaTaskStore(object):
 
         `body` 留在内存（`_waiting_bodies`），不进磁盘：这些任务最终要么提交、要么在
         重启时作废，把 prompt 整段写盘没有收益。
+
+        队列上限在锁内检查：请求线程先看计数再登记时，两个线程会同时看到旧值。
         """
         with self._lock:
+            pending = self._unfinished_locked()
+            if pending >= self.max_pending:
+                raise wb_media.MediaError(
+                    "QUEUE_FULL", "生视频队列已满（%d 条）" % pending)
             task_id = self._new_id()
             now = self._clock()
             prompt = ""
@@ -256,8 +267,9 @@ class MediaTaskStore(object):
             self._order.append(task_id)
             self._waiting_bodies[task_id] = {"body": body, "model": model,
                                              "realm": realm, "key": key or ""}
-            self._evict_locked()
+            evicted = self._evict_locked()
             self._persist_locked()
+        self._delete_outputs(evicted)
         if self.autostart:
             self.ensure_worker()
         return dict(task)
@@ -266,21 +278,55 @@ class MediaTaskStore(object):
         """注入"怎么提交"（选账号 + 调上游）。`None` 表示本进程不代提。"""
         self._submitter = submitter
 
+    def _active_locked(self):
+        """占着并发位的任务数：已提交、正在提交，加上请求线程的占位。"""
+        return self._reserved + sum(
+            1 for task in self._tasks.values()
+            if task["status"] in ("queued", "running", "submitting"))
+
+    def _unfinished_locked(self):
+        """全部未完成任务：排队、提交中、已受理与在跑，加上请求线程的占位。"""
+        return self._reserved + sum(
+            1 for task in self._tasks.values()
+            if task["status"] in ("waiting", "submitting", "queued", "running"))
+
     def active_count(self):
-        """**已经提交到上游、还没结束**的任务数（= 真正占着并发的那些）。"""
+        """**已提交、正在提交或已被请求线程占位、还没结束**的任务数（占着并发的那些）。"""
         with self._lock:
-            return sum(1 for task in self._tasks.values()
-                       if task["status"] in ("queued", "running"))
+            return self._active_locked()
 
     def busy_accounts(self):
         """正在跑任务的账号 uid 集合。调度器用它把并行任务摊到不同账号上。"""
         with self._lock:
             return {task.get("account") for task in self._tasks.values()
-                    if task["status"] in ("queued", "running") and task.get("account")}
+                    if task["status"] in ("queued", "running", "submitting")
+                    and task.get("account")}
 
     def waiting_count(self):
         with self._lock:
             return sum(1 for task in self._tasks.values() if task["status"] == "waiting")
+
+    def reserve_submission(self):
+        """请求线程提交前占住一个并发位。
+
+        返回 True 表示可以直接提交，调用方必须在提交结束（成功或失败）后调用
+        `release_submission()`；返回 False 表示并发已满，应当排队。队列已满时抛
+        `QUEUE_FULL`。检查与占位在同一把锁里完成，多个请求线程不会同时看到旧计数。
+        """
+        with self._lock:
+            pending = self._unfinished_locked()
+            if pending >= self.max_pending:
+                raise wb_media.MediaError(
+                    "QUEUE_FULL", "生视频队列已满（%d 条）" % pending)
+            if self._active_locked() >= self.concurrency:
+                return False
+            self._reserved += 1
+            return True
+
+    def release_submission(self):
+        with self._lock:
+            if self._reserved > 0:
+                self._reserved -= 1
 
     def queue_position(self, task_id):
         """排队位次（1 = 下一个被提交）。不在队列里返回 0。"""
@@ -305,7 +351,7 @@ class MediaTaskStore(object):
             return
         while True:
             with self._lock:
-                if self.active_count() >= self.concurrency:
+                if self._active_locked() >= self.concurrency:
                     return
                 candidate = next((tid for tid in self._order
                                   if self._tasks.get(tid, {}).get("status") == "waiting"),
@@ -349,20 +395,37 @@ class MediaTaskStore(object):
             # 交给轮询队列（与同步提交成功的任务同一条路）。
             self._queue.put(candidate)
 
-    def get(self, task_id):
+    def get(self, task_id, key=None):
+        """按 id 取一条任务。`key` 传字符串时只返回属于该 Key 的任务；
+        `None` 表示不按归属过滤（面板会话）。"""
         with self._lock:
             task = self._tasks.get(str(task_id or ""))
-            return dict(task) if task is not None else None
+            if task is None:
+                return None
+            if key is not None and (task.get("key") or "") != key:
+                return None
+            return dict(task)
 
-    def list(self, limit=50):
+    def list(self, limit=50, key=None):
+        """最近的任务，最多 `limit` 条。`key` 的语义与 `get()` 相同。"""
         with self._lock:
-            ids = list(reversed(self._order))[:max(1, int(limit))]
-            return [dict(self._tasks[i]) for i in ids if i in self._tasks]
+            limit = max(1, int(limit))
+            rows = []
+            for task_id in reversed(self._order):
+                task = self._tasks.get(task_id)
+                if task is None:
+                    continue
+                if key is not None and (task.get("key") or "") != key:
+                    continue
+                rows.append(dict(task))
+                if len(rows) >= limit:
+                    break
+            return rows
 
     def pending_count(self):
+        """全部未完成任务：排队、提交中、已受理与在跑。"""
         with self._lock:
-            return sum(1 for task in self._tasks.values()
-                       if task["status"] in ("queued", "running"))
+            return self._unfinished_locked()
 
     def stats(self):
         with self._lock:
@@ -540,7 +603,7 @@ class MediaTaskStore(object):
         try:
             for index, url in enumerate(outcome.get("videos") or []):
                 paths.append(self.client.download_video(
-                    account, url, self.out_dir, index=index))
+                    account, url, self.out_dir, index=index, task_id=task_id))
         except wb_media.MediaError as exc:
             # 产物已经生成了却下载不下来：把已知的 URL 留在任务行里，别让线索丢失。
             self._finish(task_id, "failed", error="下载产物失败：%s" % exc.message,
@@ -582,9 +645,14 @@ class MediaTaskStore(object):
         self._prune_outputs()
 
     def _evict_locked(self):
-        """任务表超过上限时删最旧的已完成任务（调用方已持锁）。"""
+        """任务表超过上限时删最旧的终态任务（调用方已持锁）。
+
+        返回被淘汰任务的产物路径，调用方必须在释放锁之后删除文件：
+        文件 I/O 不能放在锁内。
+        """
+        removed = []
         if len(self._order) <= self.max_tasks:
-            return
+            return removed
         for task_id in list(self._order):
             if len(self._order) <= self.max_tasks:
                 break
@@ -594,7 +662,22 @@ class MediaTaskStore(object):
                 continue
             if task["status"] in ("completed", "failed", "rejected", "lost", "cancelled"):
                 self._order.remove(task_id)
-                self._tasks.pop(task_id, None)
+                evicted = self._tasks.pop(task_id, None)
+                removed.extend((evicted or {}).get("videos") or ())
+        if removed:
+            # 同一个文件可能被多行引用，仍被其它任务引用的路径不能删。
+            referenced = {path for task in self._tasks.values()
+                          for path in (task.get("videos") or ())}
+            removed = [path for path in removed if path not in referenced]
+        return removed
+
+    def _delete_outputs(self, paths):
+        """删除产物文件；调用方负责保证此时不持锁。"""
+        for path in paths or ():
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def _prune_outputs(self):
         """清理旧产物与超量磁盘。只删**已完成**任务的 mp4，进行中的不动。"""

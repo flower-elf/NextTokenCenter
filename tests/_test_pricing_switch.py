@@ -2,6 +2,7 @@
 """
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -25,6 +26,7 @@ class PricingEnabledSettingTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-pricing-switch-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self._previous = wb_pricing._settings_dir_override
         wb_pricing.set_settings_dir(self.dir)
 
@@ -50,6 +52,8 @@ class PricingGateTests(unittest.TestCase):
     def setUp(self):
         self.accounts = tempfile.mkdtemp(prefix="wb-pricing-switch-acct-")
         self.data = tempfile.mkdtemp(prefix="wb-pricing-switch-data-")
+        self.addCleanup(shutil.rmtree, self.accounts, True)
+        self.addCleanup(shutil.rmtree, self.data, True)
         self._prev_settings = wb_pricing._settings_dir_override
         self._prev_data = wb_pricing.data_dir()
         wb_pricing.set_settings_dir(self.accounts)
@@ -124,6 +128,7 @@ class PricingBackfillTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-pricing-backfill-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.accounts = os.path.join(self.dir, "accounts")
         os.makedirs(self.accounts, exist_ok=True)
         self._prev_settings = wb_pricing._settings_dir_override
@@ -180,6 +185,8 @@ class PricingRefresherSwitchTests(unittest.TestCase):
     def setUp(self):
         self.accounts = tempfile.mkdtemp(prefix="wb-pricing-switch-loop-acct-")
         self.data = tempfile.mkdtemp(prefix="wb-pricing-switch-loop-data-")
+        self.addCleanup(shutil.rmtree, self.accounts, True)
+        self.addCleanup(shutil.rmtree, self.data, True)
         self._prev_settings = wb_pricing._settings_dir_override
         self._prev_data = wb_pricing.data_dir()
         wb_pricing.set_settings_dir(self.accounts)

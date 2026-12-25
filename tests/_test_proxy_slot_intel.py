@@ -4,10 +4,10 @@
 import json
 import os
 import sys
-import tempfile
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_ipintel as I
 import wb_proxy as proxy
@@ -131,7 +131,7 @@ check("no country means no default name",
 print()
 print("[4] the slot store keeps the exit fields")
 
-d = tempfile.mkdtemp(prefix="wb-slots-")
+d = temp_dir("wb-slots-")
 S.set_proxy_slots(d, [{
     "id": "slot-1", "name": "美国 住宅", "url": "http://127.0.0.1:17901",
     "ip": "1.2.3.4", "country": "美国", "country_code": "us",
@@ -196,7 +196,7 @@ PROBE = {
 print()
 print("[6] the routes hand the exit info over and remember it")
 
-d2 = tempfile.mkdtemp(prefix="wb-slots-")
+d2 = temp_dir("wb-slots-")
 S.set_proxy_slots(d2, [{"id": "slot-1", "name": "", "url": "http://127.0.0.1:17901"}])
 
 with mock.patch.multiple(proxy, ACCOUNTS_DIR=d2, POOL=None):
@@ -301,7 +301,7 @@ with mock.patch.multiple(proxy, ACCOUNTS_DIR=d2, POOL=None):
 print()
 print("[7] an update merges under the store lock and never overwrites a name")
 
-d3 = tempfile.mkdtemp(prefix="wb-slots-")
+d3 = temp_dir("wb-slots-")
 S.set_proxy_slots(d3, [
     {"id": "slot-1", "name": "", "url": "http://127.0.0.1:1"},
     {"id": "slot-2", "name": "已命名", "url": "http://127.0.0.1:2"},

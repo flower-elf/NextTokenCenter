@@ -12,6 +12,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_settings as S
 
@@ -54,7 +55,7 @@ def read_raw(directory):
 # ---- [1] 同进程内 load() 与 save() 不能互相踩 ----------------------------------
 print("[1] 同进程并发读写不报错")
 
-work = tempfile.mkdtemp(prefix="wb-store-race-")
+work = temp_dir("wb-store-race-")
 S.save(work, {"test_model": "glm-5.3", "filler": "x" * 8192})
 errors = []
 stop = threading.Event()
@@ -96,7 +97,7 @@ check("搏斗之后文件仍是有效 JSON", S.load(work).get("test_model") == "
 print()
 print("[2] 损坏的 settings.json 必须报错")
 
-broken = tempfile.mkdtemp(prefix="wb-store-broken-")
+broken = temp_dir("wb-store-broken-")
 with open(S.settings_path(broken), "w", encoding="utf-8") as fh:
     fh.write('{"panel_password_hash": "deadbeef", ')
 
@@ -120,13 +121,13 @@ print()
 print("[3] 顶层不是 JSON 对象时报错")
 
 for raw, label in (("[1, 2, 3]", "数组"), ("null", "null"), ('"text"', "字符串"), ("7", "数字")):
-    directory = tempfile.mkdtemp(prefix="wb-store-shape-")
+    directory = temp_dir("wb-store-shape-")
     with open(S.settings_path(directory), "w", encoding="utf-8") as fh:
         fh.write(raw)
     data, exc = attempt(S.load, directory)
     check("顶层是 %s 时抛错" % label, exc is not None, data)
 
-empty_object = tempfile.mkdtemp(prefix="wb-store-empty-")
+empty_object = temp_dir("wb-store-empty-")
 S.save(empty_object, {})
 data, exc = attempt(S.load, empty_object)
 check("顶层是空对象属于正常情况", exc is None and data == {}, (data, exc))
@@ -135,7 +136,7 @@ check("顶层是空对象属于正常情况", exc is None and data == {}, (data,
 print()
 print("[4] 带 BOM 的设置文件按合法 JSON 读取")
 
-bom = tempfile.mkdtemp(prefix="wb-store-bom-")
+bom = temp_dir("wb-store-bom-")
 with open(S.settings_path(bom), "w", encoding="utf-8-sig") as fh:
     json.dump({"test_model": "glm-5.3"}, fh, ensure_ascii=False)
 check("BOM 文件读出真实内容", S.load(bom) == {"test_model": "glm-5.3"}, S.load(bom))
@@ -145,7 +146,7 @@ check("BOM 文件里的设置生效", S.test_model(bom) == "glm-5.3", S.test_mod
 print()
 print("[5] 全新安装读成空字典")
 
-fresh = tempfile.mkdtemp(prefix="wb-store-fresh-")
+fresh = temp_dir("wb-store-fresh-")
 check("文件不存在 -> 空字典", S.load(fresh) == {}, S.load(fresh))
 check("此时面板密码仍是默认 admin", S.panel_password_is_default(fresh) is True)
 
@@ -153,7 +154,7 @@ check("此时面板密码仍是默认 admin", S.panel_password_is_default(fresh)
 print()
 print("[6] panel_password_rounds 非法值必须报错")
 
-rounds_dir = tempfile.mkdtemp(prefix="wb-store-rounds-")
+rounds_dir = temp_dir("wb-store-rounds-")
 S.set_panel_password(rounds_dir, "s3cret-pw")
 check("正常密码可以校验通过",
       S.verify_panel_password(rounds_dir, "s3cret-pw") is True)
@@ -175,7 +176,7 @@ check("恢复合法 cost 后原密码依旧有效",
 print()
 print("[7] 非 ASCII API key 正常参与比较")
 
-keys_dir = tempfile.mkdtemp(prefix="wb-store-keys-")
+keys_dir = temp_dir("wb-store-keys-")
 S.set_api_keys(keys_dir, [
     {"id": "cn", "name": "cn", "key": "密钥-测试-α", "route": ["cn"]},
     {"id": "en", "name": "en", "key": "ASCII-key", "route": ["intl"]},
@@ -203,7 +204,7 @@ check("不匹配的启动参数 key 返回 None", exc is None and extra_miss is 
 print()
 print("[8] 补 id 时先让开显式 id")
 
-slots_dir = tempfile.mkdtemp(prefix="wb-store-slots-")
+slots_dir = temp_dir("wb-store-slots-")
 S.save(slots_dir, {"proxy_slots": [
     {"name": "first", "url": "http://10.0.0.1:17901"},
     {"id": "slot-1", "name": "second", "url": "http://10.0.0.2:17902"},
@@ -230,7 +231,7 @@ check("显式 id 与补出来的 id 不相交", set(ids) >= {"slot-3", "slot-4"}
 print()
 print("[9] save() 不使用固定临时文件名")
 
-tmp_dir = tempfile.mkdtemp(prefix="wb-store-tmp-")
+tmp_dir = temp_dir("wb-store-tmp-")
 foreign = S.settings_path(tmp_dir) + ".tmp"
 with open(foreign, "w", encoding="utf-8") as fh:
     fh.write("另一个进程写到一半的内容")
@@ -251,7 +252,7 @@ check("save() 没有留下自己的临时文件",
 print()
 print("[10] 高级功能开关默认值与读写")
 
-flags_dir = tempfile.mkdtemp(prefix="wb-store-flags-")
+flags_dir = temp_dir("wb-store-flags-")
 flag_defaults = (
     ("prompt_cache_key", False),
     ("affinity_debug", False),
@@ -291,7 +292,7 @@ check("非布尔值不会打开默认关闭的开关",
       S.recent_index(flags_dir) is False, S.recent_index(flags_dir))
 
 # 环境变量优先于面板值：面板保存仍然写入，读取时被环境变量覆盖。
-env_dir = tempfile.mkdtemp(prefix="wb-store-flags-env-")
+env_dir = temp_dir("wb-store-flags-env-")
 _old_env = os.environ.get("WB_USAGE_CACHE")
 _old_recent = os.environ.get("WB_RECENT_INDEX")
 try:
@@ -307,7 +308,7 @@ try:
 
     os.environ["WB_USAGE_CACHE"] = "maybe"
     os.environ["WB_RECENT_INDEX"] = "maybe"
-    env_fresh = tempfile.mkdtemp(prefix="wb-store-flags-env2-")
+    env_fresh = temp_dir("wb-store-flags-env2-")
     check("未知值回默认开启", S.usage_cache(env_fresh) is True, S.usage_cache(env_fresh))
     check("未知值不会打开默认关闭的开关",
           S.recent_index(env_fresh) is False, S.recent_index(env_fresh))

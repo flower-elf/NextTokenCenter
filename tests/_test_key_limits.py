@@ -12,7 +12,8 @@ import time
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
-_TMP = tempfile.mkdtemp(prefix="wb-keylimits-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-keylimits-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.makedirs(os.environ["ACCOUNTS_DIR"], exist_ok=True)
@@ -133,7 +134,7 @@ check("积分负数拒绝", S.clean_quota_credit(-0.5)[1] != "")
 print()
 print("[3] 字段写入与读回")
 
-d = tempfile.mkdtemp(prefix="wb-keylimits-d-")
+d = temp_dir("wb-keylimits-d-")
 S.set_api_keys(d, [{"id": "k1", "name": "限额", "key": "key-one", "expires_at": 1790000000,
                     "quota_tokens": 1000, "quota_credit": 2.5,
                     "ip_allowlist": ["10.0.0.0/24", "127.0.0.1"],
@@ -223,6 +224,32 @@ with tempfile.TemporaryDirectory(prefix="wb-keylimits-") as directory:
 
         missing = save({"reset_key_usage": "nope"})
         check("重置不存在的 Key 返回 404", missing.status == 404, missing.status)
+
+        settings_file = S.settings_path(directory)
+        with open(settings_file, "rb") as fh:
+            before = fh.read()
+        mixed = save({"api_keys": [{"key": "wb-partial-key", "name": "partial",
+                                    "route": [], "enabled": True}],
+                      "upstream": "not-an-object"})
+        check("同一请求里 API Key 合法而 upstream 非法时返回 400",
+              mixed.status == 400, mixed.status)
+        with open(settings_file, "rb") as fh:
+            after = fh.read()
+        check("400 的保存没有写 settings.json", before == after)
+        check("400 的保存没有留下新 Key",
+              all(k.get("key") != "wb-partial-key" for k in S.api_keys(directory)))
+
+        with open(settings_file, "rb") as fh:
+            before_delete = fh.read()
+        deleted = save({"api_keys": [], "deleted_api_key_ids": ["k1"],
+                        "upstream": "not-an-object"})
+        check("带软删除的混合提交同样返回 400", deleted.status == 400, deleted.status)
+        with open(settings_file, "rb") as fh:
+            after_delete = fh.read()
+        check("400 的保存没有落盘软删除", before_delete == after_delete)
+        check("被拒绝的软删除没有退役 Key",
+              [k["id"] for k in S.api_keys(directory)] == ["k1"],
+              S.api_keys(directory))
 
 print()
 print("[5] 用量的累计与重置")
@@ -352,6 +379,18 @@ check("积分用尽也是 quota_exceeded",
       == "quota_exceeded")
 check("还没到配额是 ok",
       S.key_status({"enabled": True, "quota_tokens": 5}, {"total_tokens": 4}, now) == "ok")
+
+print()
+print("[8] 读取 Key 列表失败时按需要认证处理")
+
+with tempfile.TemporaryDirectory(prefix="wb-keylimits-broken-") as directory:
+    with open(S.settings_path(directory), "w", encoding="utf-8") as fh:
+        fh.write("{broken")
+    with mock.patch.multiple(proxy, ACCOUNTS_DIR=directory, API_KEY=None), \
+            mock.patch.object(proxy, "log", lambda *a, **k: None):
+        check("auth_required 在读失败时返回真", proxy.auth_required() is True)
+        check("identify_key 在读失败时返回 None",
+              proxy.identify_key("any-key") is None)
 
 print()
 print("PASS=%d FAIL=%d" % (PASS, FAIL))

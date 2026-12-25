@@ -11,7 +11,8 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_TMP = tempfile.mkdtemp(prefix="wb-catalog-refresh-")
+from _isolated_dirs import temp_dir  # noqa: E402
+_TMP = temp_dir("wb-catalog-refresh-")
 os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["WB_PROXY_USAGE_DIR"] = _TMP
 os.environ["WB_PROXY_CATALOG_DIR"] = os.path.join(_TMP, "catalog")

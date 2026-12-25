@@ -822,9 +822,18 @@ class CostAndShapeTests(unittest.TestCase):
     def test_public_task_completed_carries_signed_url(self):
         out = M.public_task({"id": "t-1", "status": "completed",
                              "videos": ["/v1/videos/t-1/content?i=0"]},
-                            content_url="/v1/videos/t-1/content?i=0&t=abc")
-        self.assertEqual(out["url"], "/v1/videos/t-1/content?i=0&t=abc")
+                            content_urls=["/v1/media/content/t-1?token=abc&index=0"])
+        self.assertEqual(out["url"], "/v1/media/content/t-1?token=abc&index=0")
+        self.assertNotIn("urls", out)
         self.assertNotIn("videos", out)
+
+    def test_public_task_multi_video_carries_all_urls(self):
+        urls = ["/v1/media/content/t-1?token=a&index=0",
+                "/v1/media/content/t-1?token=b&index=1"]
+        out = M.public_task({"id": "t-1", "status": "completed",
+                             "videos": ["a", "b"]}, content_urls=urls)
+        self.assertEqual(out["url"], urls[0])
+        self.assertEqual(out["urls"], urls)
 
     def test_public_task_credit_survives(self):
         out = M.public_task({"id": "t", "status": "completed", "credit": 57.14})
@@ -834,7 +843,7 @@ class CostAndShapeTests(unittest.TestCase):
 class ReferenceMaterialTests(unittest.TestCase):
     """参考素材：数量上限、首尾帧互斥、上游字段形状。
 
-    这些断言钉的都是**实测出来的上游契约**（见 docs/MEDIA-IMPL.md §16）：
+    这些断言钉的都是**实测出来的上游契约**：
     `reference_images` 是 `[{image_url}]` 对象数组，不是字符串数组；数量上限来自
     目录的 `maxReferenceImages` 等字段；minimax 的首尾帧与参考素材互斥。
     """

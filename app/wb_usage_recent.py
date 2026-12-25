@@ -2,10 +2,12 @@
 
 索引与日志同生命周期，位置校验复用用量模块的日志指纹。
 """
+import bisect
 import json
 import os
 import threading
 import time
+from array import array
 
 import wb_pricing
 import wb_settings
@@ -15,7 +17,8 @@ from wb_usage_cache import _usage_cache_counts_ok, _usage_cache_int
 from wb_usage import (
     _account_realm_map, _count_usage_line, _ensure_dir, _gw, _key_usage_row_id,
     _log_offset_holds, _log_tail_signature, _realm_fold_reproducible,
-    _usage_log_key, count_usage_rows, realm_scope, row_matches_realm, row_realm,
+    _scan_usage_from, _usage_log_key, count_usage_rows, normalize_row_model,
+    realm_scope, row_matches_realm, row_realm,
 )
 
 # 索引单独落盘，不并进 checkpoint：对象只有日志本身，校验与写盘策略跟着日志走。
@@ -530,6 +533,7 @@ def _recent_index_read(start, realm, skip, take):
                         continue
                     if not isinstance(item, dict):
                         return None     # 索引覆盖的字节里不该有这种行
+                    normalize_row_model(item)
                     if realm and not row_matches_realm(item, realm):
                         continue
                     if seen < skip:
@@ -545,18 +549,23 @@ def _recent_index_read(start, realm, skip, take):
         return None
     return rows
 
-def _recent_backward_page(realm, page, limit):
+def _recent_backward_page(realm, page, limit, filters=None, end_offset=None):
     """扫描路径：从尾部按 256KB 块往回读，凑够 page*limit 条再切片。
 
     页深越大读得越多，所以索引可用时不走这里；索引答不了时它是唯一正确答案。
+    filters 给出时逐行套用同一套列与时间条件；end_offset 把读取限制在已计数
+    的那段字节里，避免计数和取页之间新写下的行改变分页。
     """
     target_count = page * limit
     matching = []
     chunk = 256 * 1024
     try:
         with open(_gw().USAGE_LOG, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            pos = fh.tell()
+            if end_offset is None:
+                fh.seek(0, os.SEEK_END)
+                pos = fh.tell()
+            else:
+                pos = end_offset
             buf = b""
             while pos > 0 and len(matching) < target_count:
                 step = min(chunk, pos)
@@ -573,7 +582,12 @@ def _recent_backward_page(realm, page, limit):
                         item = json.loads(st.decode("utf-8", "replace"))
                     except Exception:
                         continue
+                    if not isinstance(item, dict):
+                        continue
+                    normalize_row_model(item)
                     if realm and not row_matches_realm(item, realm):
+                        continue
+                    if filters and not _recent_row_matches(item, filters):
                         continue
                     matching.append(item)
                     if len(matching) >= target_count:
@@ -581,8 +595,12 @@ def _recent_backward_page(realm, page, limit):
             if len(matching) < target_count and buf.strip():
                 try:
                     item = json.loads(buf.strip().decode("utf-8", "replace"))
-                    if not realm or row_matches_realm(item, realm):
-                        matching.append(item)
+                    if isinstance(item, dict):
+                        normalize_row_model(item)
+                        if ((not realm or row_matches_realm(item, realm))
+                                and (not filters
+                                     or _recent_row_matches(item, filters))):
+                            matching.append(item)
                 except Exception:
                     pass
     except FileNotFoundError:
@@ -592,6 +610,163 @@ def _recent_backward_page(realm, page, limit):
     start_idx = (page - 1) * limit
     end_idx = start_idx + limit
     return matching[start_idx:end_idx]
+
+# ---------------------------------------------------------------------------
+# 时间窗的精确计数。
+#
+# 面板的请求日志默认带 range（24h/7d/30d），旧实现只要 filters 非空就整份
+# 解析并把所有匹配行驻留在内存。行在请求结束时追加，at 在构造行时取，并发
+# 请求可能后写先完成：at 与文件顺序不保证单调，反向扫描不能拿 at < since
+# 当停止条件。这里维护按 realm 的 at 索引，一次增量折叠，
+# 之后只读新增字节；总数用二分精确计数，页行仍从尾部反向读、凑够就停。
+# 索引覆盖不到（日志被替换、坏行、归属复算不了、窗口早于保留期）时返回
+# None，调用方退回全量路径，结果与旧路径逐字相同。
+# 面板最长窗口是 30 天，多留两天余量；更早的自定义窗口退回全量路径。
+_RECENT_WINDOW_KEEP = 32 * 86400
+_RECENT_WINDOW_REALM_CAP = 6
+_recent_window_lock = threading.Lock()
+_recent_window_state = {}
+
+
+def _recent_window_blank():
+    """一份空的时间窗索引状态。"""
+    return {"offset": 0, "key": None, "tail": b"", "legacy": False,
+            "realm_map": None, "ats": {}, "covered_from": None,
+            "giveup_key": None}
+
+
+def _recent_window_restart(state, realm_map):
+    """清回零重新折（保留归属口径），日志换了或坏行之后才走这里。"""
+    state.update(_recent_window_blank())
+    state["realm_map"] = realm_map
+
+
+def _recent_window_resume_ok(state, log_key):
+    """索引覆盖的字节仍是这份日志的前缀。"""
+    return (_log_offset_holds(state["key"], log_key, state["offset"])
+            and _log_tail_signature(state["offset"]) == state["tail"])
+
+
+def _recent_window_trim(state):
+    """丢掉保留期之外的 at，并把覆盖下界抬到剪枝线。"""
+    cutoff = time.time() - _RECENT_WINDOW_KEEP
+    trimmed = False
+    for ats in state["ats"].values():
+        index = bisect.bisect_left(ats, cutoff)
+        if index:
+            del ats[:index]
+            trimmed = True
+    if trimmed:
+        floor = state["covered_from"]
+        state["covered_from"] = cutoff if floor is None else max(floor, cutoff)
+
+
+def _recent_window_fold(state):
+    """把索引推进到日志尾部；返回 True 表示覆盖完整。"""
+    def fold(row):
+        realm = row_realm(row)
+        if not isinstance(realm, str):
+            raise ValueError("bad realm")
+        if not row.get("realm") and row.get("account"):
+            state["legacy"] = True
+        at = row.get("at") or 0
+        # bool 是 int 的子类，但 False 表示缺失的 at，按 0 计即可；nan / inf
+        # 排序不可靠，交给全量路径，那里比较两个边界都取不到确定答案。
+        if (isinstance(at, bool) or not isinstance(at, (int, float))
+                or at != at or at in (float("inf"), float("-inf"))):
+            raise ValueError("bad at")
+        ats = state["ats"].get(realm)
+        if ats is None:
+            if len(state["ats"]) >= _RECENT_WINDOW_REALM_CAP:
+                raise ValueError("too many realms")
+            ats = state["ats"][realm] = array("d")
+        bisect.insort(ats, float(at))
+
+    offset, error = _scan_usage_from(state["offset"], fold)
+    if error is not None:
+        # 折不动的一行（坏 at / 坏 realm / 解不出的字节）：整份丢掉，并记住
+        # 这个文件；同一个文件不再重试，等它被换掉再重建。
+        log_key = _usage_log_key()
+        _recent_window_restart(state, state["realm_map"])
+        state["giveup_key"] = (log_key[1], log_key[2])
+        return False
+    try:
+        size = os.path.getsize(_gw().USAGE_LOG)
+    except OSError:
+        return False
+    # 末尾半行：已折的行要记住，下一趟从半行处接着读，否则会重复计数。
+    state["offset"] = offset
+    state["tail"] = _log_tail_signature(offset)
+    if state["tail"] is None or offset != size:
+        return False
+    _recent_window_trim(state)
+    return True
+
+
+def _recent_window_total(realm, since, until):
+    """窗口内的记录数与已覆盖字节；索引不可用时返回 None。
+
+    返回 (total, end_offset)。end_offset 是计数那一刻的日志位置，取页时只读
+    这段前缀，计数与分页描述同一批字节。
+    """
+    with _recent_window_lock:
+        state = _recent_window_state
+        if not state:
+            state.update(_recent_window_blank())
+        log_key = _usage_log_key()
+        identity = (log_key[1], log_key[2])
+        if state.get("giveup_key") == identity:
+            return None
+        if state.get("giveup_key") is not None:
+            state["giveup_key"] = None      # 日志被换掉：再给一次机会
+        realm_map = _recent_index_realm_map_json(_account_realm_map())
+        if state["key"] is None:
+            _recent_window_restart(state, realm_map)
+        elif not _recent_window_resume_ok(state, log_key):
+            _recent_window_restart(state, realm_map)
+        if not _recent_window_fold(state):
+            return None
+        if state["legacy"]:
+            disk = _account_realm_map()
+            if (state["realm_map"] != _recent_index_realm_map_json(disk)
+                    or not _realm_fold_reproducible(disk)):
+                # 归属口径变了：这一份按旧归属折的计数不可信，下次按新归属重折。
+                _recent_window_restart(
+                    state, _recent_index_realm_map_json(disk))
+                return None
+        floor = state["covered_from"]
+        if since is None:
+            if floor is not None:
+                return None                 # 保留期外的行已经删掉，全历史数不准
+        elif floor is not None and since < floor:
+            return None
+        names = [realm] if realm else list(state["ats"])
+        total = 0
+        for name in names:
+            ats = state["ats"].get(name)
+            if not ats:
+                continue
+            lo = bisect.bisect_left(ats, since) if since is not None else 0
+            hi = (bisect.bisect_right(ats, until) if until is not None
+                  else len(ats))
+            if hi > lo:
+                total += hi - lo
+        return total, state["offset"]
+
+
+_COLUMN_FILTERS = ("key", "status", "model", "account", "ip")
+
+
+def _window_only_filters(filters):
+    """只有时间窗条件、没有列筛选时为 True。"""
+    if not filters:
+        return False
+    if filters.get("since") is None and filters.get("until") is None:
+        return False
+    if set(filters) - {"since", "until", "realm"}:
+        return False
+    return not any(filters.get(name) for name in _COLUMN_FILTERS)
+
 
 def _recent_row_failed(row):
     if row.get("error"):
@@ -642,6 +817,7 @@ def _recent_filtered_rows(realm, filters):
                     continue
                 if not isinstance(row, dict):
                     continue
+                normalize_row_model(row)
                 if effective_realm and not row_matches_realm(row, effective_realm):
                     continue
                 if filters and not _recent_row_matches(row, filters):
@@ -658,8 +834,9 @@ def _recent_filtered_rows(realm, filters):
 def recent_usage(limit=100, realm=None, page=1, filters=None):
     """日志尾部的分页行，第 1 页最新；索引可用时从索引直接定位。
 
-    索引答不了就整段退回 _recent_backward_page()，两条路的输出逐字相同；
-    取页开销在毫秒量级。
+    只有时间窗条件时，总数来自按 realm 的 at 索引，页行从尾部反向读；带列
+    筛选或索引覆盖不到时才整份解析。两条路的输出逐字相同，取页开销在毫秒
+    量级。
     """
     try:
         limit = max(1, int(limit))
@@ -671,12 +848,28 @@ def recent_usage(limit=100, realm=None, page=1, filters=None):
         page = 1
     realm = realm_scope(realm)
     if filters:
-        rows = _recent_filtered_rows(realm, filters)
-        total = len(rows)
-        total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
-        page = min(page, total_pages)
-        start = (page - 1) * limit
-        page_rows = rows[start:start + limit]
+        effective_realm = realm or filters.get("realm")
+        window = None
+        if _window_only_filters(filters):
+            # 只有时间窗：总数来自 at 索引，页行从尾部反向读，不驻留全部匹配行。
+            window = _recent_window_total(effective_realm,
+                                          filters.get("since"),
+                                          filters.get("until"))
+        if window is not None:
+            total, end_offset = window
+            total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+            page = min(page, total_pages)
+            page_rows = _recent_backward_page(effective_realm, page, limit,
+                                              filters=filters,
+                                              end_offset=end_offset)
+        else:
+            # 列筛选或索引覆盖不到：保持整份解析的旧路径，结果不变。
+            rows = _recent_filtered_rows(realm, filters)
+            total = len(rows)
+            total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+            page = min(page, total_pages)
+            start = (page - 1) * limit
+            page_rows = rows[start:start + limit]
         index = None
     else:
         index = _recent_index_ready(realm_filtered=bool(realm))

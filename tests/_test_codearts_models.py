@@ -23,6 +23,7 @@ import wb_proxy  # noqa: E402
 import wb_settings  # noqa: E402
 import wb_http  # noqa: E402
 import wb_startup  # noqa: E402
+import wb_usage  # noqa: E402
 from _fake_codearts import start_server, stop_server  # noqa: E402
 
 PASS = FAIL = 0
@@ -120,7 +121,7 @@ try:
           C._credit_label([{"ratio_display": "按量计费"}]) == ""
           and C._credit_label([{"ratio_display": "x"}]) == ""
           and C._credit_label(None) == "")
-    check("no multiplier is not free", not wb_proxy.credits_is_free(
+    check("no multiplier is not free", not wb_usage.credits_is_free(
         vision.get("credits")))
 
     # 没有可用账号 -> 503

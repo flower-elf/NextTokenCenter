@@ -156,8 +156,15 @@ check("tool_use block is present",
       msg["content"][2]["type"] == "tool_use" and msg["content"][2]["input"] == {"cmd": "ls"}, msg["content"])
 check("stop_reason maps tool_calls -> tool_use", msg["stop_reason"] == "tool_use", msg["stop_reason"])
 check("usage maps cache fields",
-      msg["usage"] == {"input_tokens": 10, "output_tokens": 5,
+      msg["usage"] == {"input_tokens": 4, "output_tokens": 5,
                        "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2}, msg["usage"])
+check("input plus both cache buckets equals the upstream prompt_tokens",
+      msg["usage"]["input_tokens"] + msg["usage"]["cache_read_input_tokens"]
+      + msg["usage"]["cache_creation_input_tokens"] == 10, msg["usage"])
+no_write = P.chat_to_messages({"usage": {"prompt_tokens": 10, "completion_tokens": 1,
+                                          "prompt_cache_hit_tokens": 4}})
+check("a cache read without a write is deducted once",
+      no_write["usage"]["input_tokens"] == 6, no_write["usage"])
 check("no thinking block without reasoning_content",
       all(b["type"] != "thinking" for b in
           P.chat_to_messages({"choices": [{"message": {"content": "hi"}}]})["content"]),

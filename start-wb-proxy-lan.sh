@@ -94,6 +94,17 @@ if [ -z "$PYEXE" ]; then
   exit 1
 fi
 
+# 绿色包只内置 Windows 运行时；POSIX 用户自备解释器后还要装第三方依赖，
+# 这三个包在导入期就要用到，缺了网关会立刻崩溃。
+if ! "$PYEXE" -c 'import cryptography, brotli, zstandard' >/dev/null 2>&1; then
+  echo "[ERROR] Python dependencies are missing."
+  echo
+  echo "Install them with:"
+  echo "  \"$PYEXE\" -m pip install -r \"$HERE/requirements.txt\""
+  echo
+  exit 1
+fi
+
 PYREAL="$("$PYEXE" -c 'import sys; print(sys.executable)' 2>/dev/null || echo "$PYEXE")"
 
 echo "==========================================================="

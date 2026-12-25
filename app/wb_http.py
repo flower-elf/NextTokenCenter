@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler
 
 import wb_accounts
@@ -22,10 +23,19 @@ from urllib.parse import parse_qs, urlparse
 from wb_chat_routes import ChatRoutes
 from wb_media_routes import MediaRoutes
 from wb_models import announce_model_aliases
-from wb_panel_routes import PanelRoutes
+from wb_panel_routes import PanelRoutes, client_ip
 from wb_translate import anthropic_error_obj
 
 _GATEWAY = None
+
+# 日志里的敏感查询参数：请求行会带 ?key=/&pwd=，值必须在写日志前替换掉。
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|api-key|pwd|password|token|access_token|refresh_token)=)[^&\s]*")
+
+
+def redact_query_secrets(text):
+    """把查询串里的凭据值替换成 ***，其余参数与文案原样保留。"""
+    return _SECRET_QUERY_RE.sub(r"\1***", str(text))
 
 
 def _g():
@@ -58,6 +68,16 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
     # 客户端连接的读写超时：只发请求头不发正文、或保持连接却不发下一个请求的
     # 连接到时关闭，不会永久占住处理线程；上游连接另有超时。
     timeout = int(os.environ.get("WB_CLIENT_TIMEOUT", 120))
+    # 拒绝请求时排空正文的预算。排空只为让应答不因未读字节被 RST 掉，不保证
+    # 读完：未终止的 chunked 或慢速正文到了预算就关闭连接。
+    DRAIN_BODY_TIMEOUT = 2.0
+    DRAIN_BODY_BYTES = 1 * 1024 * 1024
+    # 是否已经写出响应头；分发路径上的未捕获异常据此决定回 500 还是关闭连接。
+    _response_started = False
+
+    def send_response_only(self, code, message=None):
+        self._response_started = True
+        super().send_response_only(code, message)
 
     def handle_one_request(self):
         # keep-alive 上同一个 Handler 实例服务整条连接，鉴权状态必须每请求复位：
@@ -65,6 +85,7 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
         # API Key 的出口绑定，被发到错误的上游出口。
         self.key_entry = None
         self.audit = None
+        self._response_started = False
         wb_usage.bind_audit(None)
         # ETag 同理：留着上一轮的值，下一次 _json() 会把别的请求的 ETag 发出去。
         self._json_etag = None
@@ -103,8 +124,37 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
         if not hasattr(self, mname):
             self.send_error(501, "Unsupported method (%r)" % self.command)
             return
-        getattr(self, mname)()
-        self.wfile.flush()
+        try:
+            getattr(self, mname)()
+            self.wfile.flush()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            self.close_connection = True
+        except wb_settings.SettingsError:
+            self._handle_unhandled_exception(
+                "settings file is unreadable; see the server log")
+        except Exception:
+            self._handle_unhandled_exception("internal server error")
+
+    def _handle_unhandled_exception(self, message):
+        """分发路径上的未捕获异常：先记完整 traceback，再决定怎样收尾。
+
+        响应头尚未写出时回 500 JSON；已经写出时不能再写第二个响应，关闭连接。
+        设置文件错误的明细只进服务器日志，响应里不带文件路径。
+        """
+        try:
+            _g().log(redact_query_secrets(
+                "unhandled error on %s %s:\n%s"
+                % (getattr(self, "command", ""), getattr(self, "path", ""),
+                   traceback.format_exc())))
+        except Exception:
+            pass
+        if self._response_started:
+            self.close_connection = True
+            return
+        try:
+            self._error(500, message, "server_error")
+        except Exception:
+            self.close_connection = True
 
     def handle(self):
         try:
@@ -135,7 +185,7 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
                     return
         except Exception:
             pass
-        _g().log(fmt % args)
+        _g().log(redact_query_secrets(fmt % args))
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -235,43 +285,137 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
             # 让客户端收到应答加断开。
             self.close_connection = True
             return
+        deadline = time.monotonic() + self.DRAIN_BODY_TIMEOUT
         remaining = length
+        connection = getattr(self, "connection", None)
+        old_timeout = self._drain_saved_timeout(connection)
         try:
             while remaining > 0:
-                chunk = self.rfile.read(min(remaining, 65536))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.close_connection = True
+                    return
+                self._drain_apply_timeout(connection, left)
+                try:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                except Exception:
+                    # 对端断开或读超时：不再等待剩余正文。
+                    self.close_connection = True
+                    return
                 if not chunk:
-                    break
+                    return
                 remaining -= len(chunk)
+        finally:
+            self._drain_restore_timeout(connection, old_timeout)
+
+    def _drain_saved_timeout(self, connection):
+        """记下连接原超时，排空结束后恢复。"""
+        if connection is None:
+            return None
+        try:
+            return connection.gettimeout()
         except Exception:
-            # 读到空说明对端已断开，无需再对齐。
+            return None
+
+    def _drain_apply_timeout(self, connection, left):
+        if connection is None:
+            return
+        limit = left
+        timeout = getattr(self, "timeout", 0) or 0
+        if timeout > 0:
+            limit = min(limit, float(timeout))
+        try:
+            connection.settimeout(max(0.01, limit))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _drain_restore_timeout(connection, old_timeout):
+        if connection is None or old_timeout is None:
+            return
+        try:
+            connection.settimeout(old_timeout)
+        except Exception:
             pass
 
     def _drain_chunked_body(self):
-        """读掉 chunked 正文（以零长度块结束）。"""
+        """读掉 chunked 正文（以零长度块结束），受字节预算与总时限约束。"""
+        budget = self.DRAIN_BODY_BYTES
+        deadline = time.monotonic() + self.DRAIN_BODY_TIMEOUT
+        connection = getattr(self, "connection", None)
+        old_timeout = self._drain_saved_timeout(connection)
         try:
             while True:
-                line = self.rfile.readline(65536)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.close_connection = True
+                    return
+                self._drain_apply_timeout(connection, left)
+                try:
+                    line = self.rfile.readline(65536)
+                except Exception:
+                    self.close_connection = True
+                    return
                 if not line:
                     return
                 size_field = line.split(b";", 1)[0].strip()
                 if not size_field:
                     continue
-                size = int(size_field, 16)
+                try:
+                    size = int(size_field, 16)
+                except ValueError:
+                    self.close_connection = True
+                    return
+                if size < 0:
+                    self.close_connection = True
+                    return
                 if size == 0:
                     # 可选的 trailer，然后是结尾空行。
                     while True:
-                        trailer = self.rfile.readline(65536)
+                        left = deadline - time.monotonic()
+                        if left <= 0 or budget <= 0:
+                            self.close_connection = True
+                            return
+                        self._drain_apply_timeout(connection, left)
+                        try:
+                            trailer = self.rfile.readline(65536)
+                        except Exception:
+                            self.close_connection = True
+                            return
+                        budget -= len(trailer)
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             return
+                budget -= size
+                if budget < 0:
+                    self.close_connection = True
+                    return
                 remaining = size
                 while remaining > 0:
-                    data = self.rfile.read(min(remaining, 65536))
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.close_connection = True
+                        return
+                    self._drain_apply_timeout(connection, left)
+                    try:
+                        data = self.rfile.read(min(remaining, 65536))
+                    except Exception:
+                        self.close_connection = True
+                        return
                     if not data:
                         return
                     remaining -= len(data)
-                self.rfile.read(2)  # 每个块数据后的 CRLF
-        except Exception:
-            self.close_connection = True
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.close_connection = True
+                    return
+                self._drain_apply_timeout(connection, left)
+                try:
+                    self.rfile.read(2)  # 每个块数据后的 CRLF
+                except Exception:
+                    self.close_connection = True
+                    return
+        finally:
+            self._drain_restore_timeout(connection, old_timeout)
 
     # 超长请求行的排空预算：对端已经异常，排到正常客户端能看到 414 应答即可。
     OVERSIZED_DRAIN_LIMIT = 8 * 1024 * 1024
@@ -476,9 +620,10 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
         else:
             key_id = (self.key_entry or {}).get("id") or ""
         try:
-            ip = self.client_address[0] if self.client_address else ""
+            peer_ip = self.client_address[0] if self.client_address else ""
         except Exception:
-            ip = ""
+            peer_ip = ""
+        ip = client_ip(peer_ip, getattr(self, "headers", None))
         self.audit = {"key_id": key_id, "ip": ip, "api": api, "status": None}
         return wb_usage.bind_audit(self.audit)
 
@@ -499,15 +644,16 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
                       % time.strftime("%Y-%m-%d %H:%M",
                                       time.localtime(entry.get("expires_at") or 0)))
             return self._refuse_key_limit(401, reason, is_messages)
-        client_ip = ""
+        peer_ip = ""
         try:
-            client_ip = self.client_address[0] if self.client_address else ""
+            peer_ip = self.client_address[0] if self.client_address else ""
         except Exception:
-            client_ip = ""
-        if not wb_settings.ip_allowed(entry.get("ip_allowlist"), client_ip):
+            peer_ip = ""
+        client_addr = client_ip(peer_ip, getattr(self, "headers", None))
+        if not wb_settings.ip_allowed(entry.get("ip_allowlist"), client_addr):
             reason = ("请求来源 %s 不在 API Key「%s」的 IP 白名单内（白名单：%s）。"
                       "请在面板「设置」页修改该 Key 的白名单。"
-                      % (client_ip or "未知",
+                      % (client_addr or "未知",
                          entry.get("name") or "未命名",
                          "、".join(entry.get("ip_allowlist") or []) or "-"))
             return self._refuse_key_limit(403, reason, is_messages)
@@ -734,11 +880,11 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
             return self._get_v1_models()
         if path in ("/v1/media/models", "/media/models"):
             return self._get_media_models(query)
-        if path == "/v1/media/tasks":
+        if path in ("/v1/media/tasks", "/media/tasks"):
             return self._get_media_tasks(query)
-        if path.startswith("/v1/videos/"):
+        if path.startswith(("/v1/videos/", "/videos/")):
             return self._get_media_video(path, query)
-        if path.startswith("/v1/media/content/"):
+        if path.startswith(("/v1/media/content/", "/media/content/")):
             return self._get_media_content(path.rsplit("/", 1)[-1], query)
         if path in ("/usage", "/v1/usage"):
             return self._get_v1_usage(query)
@@ -903,6 +1049,9 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
         if is_media_route:
             if not self._authorized():
                 return
+            self._begin_audit(wb_usage.chat_api_name(path))
+            if not self._key_limits_ok(False):
+                return
             payload = self._payload_or_error()
             if payload is None:
                 return
@@ -934,6 +1083,12 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
         if is_account_route:
             return self._handle_accounts(path, payload)
         _g()._apply_background_model_alias(payload)
+        # Chat、Responses、completions 都按模型路由与计费；缺了模型不产生任何出站请求，
+        # 也不该先占 Key 并发槽再记一条 429/503 用量。
+        if not is_messages_route:
+            model_value = payload.get("model")
+            if not isinstance(model_value, str) or not model_value.strip():
+                return self._error(400, "model is required", "invalid_request_error")
         # 检查这个 API Key 的并发上限
         key_ok, cur_key_conc, max_key_conc = _g()._acquire_key_slot(self.key_entry)
         key_slot_held = bool(key_ok and max_key_conc > 0)
@@ -951,27 +1106,39 @@ class Handler(PanelRoutes, ChatRoutes, MediaRoutes, BaseHTTPRequestHandler):
             if is_messages_route:
                 if path.endswith("/count_tokens"):
                     return self._handle_messages_count_tokens(payload)
-                if not _g()._chat_slots.acquire(timeout=_g().CHAT_SLOT_WAIT_SECONDS):
-                    message = ("gateway is at its concurrent chat limit "
-                               "(%d in flight); retry shortly" % _g().MAX_CONCURRENT_CHAT)
-                    wb_usage.record_error(payload.get("model") or "unknown", 503, message,
-                                 stream=payload.get("stream"), key=self._key_id())
-                    return self._anthropic_error(503, message, "overloaded_error")
-                try:
-                    return self._handle_messages(payload)
-                finally:
-                    _g()._chat_slots.release()
+                ok, result = self._with_chat_slot(
+                    lambda: self._handle_messages(payload))
+                if ok:
+                    return result
+                message = ("gateway is at its concurrent chat limit "
+                           "(%d in flight); retry shortly" % _g().MAX_CONCURRENT_CHAT)
+                wb_usage.record_error(payload.get("model") or "unknown", 503, message,
+                             stream=payload.get("stream"), key=self._key_id())
+                return self._anthropic_error(503, message, "overloaded_error")
             # 下面两条 OpenAI 形状的路由最长占线程 600 秒，全程持有一个并发
-            # 槽位，在 finally 释放，提前返回（含客户端断开）也会归还。
-            if not _g()._chat_slots.acquire(timeout=_g().CHAT_SLOT_WAIT_SECONDS):
-                return self._error(503, "gateway is at its concurrent chat limit "
-                                        "(%d in flight); retry shortly" % _g().MAX_CONCURRENT_CHAT)
-            try:
-                return self._dispatch_chat_post(path, payload)
-            finally:
-                _g()._chat_slots.release()
+            # 槽位，提前返回（含客户端断开）也会归还。
+            ok, result = self._with_chat_slot(
+                lambda: self._dispatch_chat_post(path, payload))
+            if ok:
+                return result
+            return self._error(503, "gateway is at its concurrent chat limit "
+                                    "(%d in flight); retry shortly" % _g().MAX_CONCURRENT_CHAT)
         finally:
             _g()._release_key_slot(self.key_entry, key_slot_held)
+
+    def _with_chat_slot(self, operation):
+        """占一个 chat 并发槽执行 operation，返回 (是否拿到槽, 结果)。
+
+        acquire 与 release 用同一个局部引用：面板保存并发上限会整体替换模块上的
+        信号量，finally 里重新读模块属性会把许可还给新对象并抛 ValueError。
+        """
+        slots = _g()._chat_slots
+        if not slots.acquire(timeout=_g().CHAT_SLOT_WAIT_SECONDS):
+            return False, None
+        try:
+            return True, operation()
+        finally:
+            slots.release()
 
     def _read_chunked_body(self, max_bytes=None):
         """把 Transfer-Encoding: chunked 正文解码成字节。

@@ -288,7 +288,7 @@ export function createMaintenanceTab(page) {
             ${textRow(ctl, {
               name: '可信反向代理', field: 'trustedProxies',
               placeholder: '例如 127.0.0.1,10.0.0.0/8',
-              desc: '只有来自这些 IP 或 CIDR 的请求才读取 X-Real-IP 与 X-Forwarded-For。',
+              desc: '只有来自这些 IP 或 CIDR 的对端，才从 X-Real-IP 与 X-Forwarded-For 取真实客户端地址，用于登录限流、Key 的 IP 白名单和用量审计。',
             })}
 
             <div class="section-label">更新</div>

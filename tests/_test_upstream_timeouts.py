@@ -4,9 +4,14 @@
 """
 import json
 import os
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 _startup_dir = tempfile.TemporaryDirectory(prefix="upstream-timeouts-")
@@ -17,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import wb_accounts
 import wb_proxy
 import wb_settings
+import wb_upstream_pool
 
 
 def clear_device_token_cache():
@@ -330,6 +336,148 @@ class StreamTimeoutTests(unittest.TestCase):
                 view = wb_proxy.runtime_settings_view()
         self.assertIn("upstream", view)
         self.assertEqual(view["upstream"]["idle_timeout_seconds"], 300)
+
+
+class _SilentHandler(BaseHTTPRequestHandler):
+    """收到完整请求后不回响应头，模拟上游卡在生成阶段。"""
+
+    protocol_version = "HTTP/1.1"
+    received = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        type(self).received.append(self.path)
+        time.sleep(3.0)
+
+
+class _SilentServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def _single_account_pool(account):
+    """open_upstream 需要的最小账号池表面。"""
+
+    class Pool(object):
+        accounts = [account]
+        affinity = type("Affinity", (), {
+            "unbind": lambda self, key: None,
+            "demote": lambda self, key, uid=None: None,
+        })()
+
+        def count_ready(self, realm, model=None):
+            return 1
+
+        def pick_for_session(self, realm, session_key=None, exclude=(),
+                             model=None, page=None, claim=None):
+            return account
+
+        def apply_remaining_weights(self, weights=None):
+            return weights or {}
+
+        def apply_daily_token_limit(self, *args, **kwargs):
+            return 0
+
+        def apply_daily_credit_limit(self, *args, **kwargs):
+            return 0
+
+        def apply_model_daily_token_limit(self, *args, **kwargs):
+            return 0
+
+        def apply_reserve_credits(self, values=None):
+            return None
+
+        def apply_expiring_window(self, values=None):
+            return None
+
+        def apply_credit_rates(self, per_day=None):
+            return None
+
+    return Pool()
+
+
+class _NullResponse(object):
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class RequestResendTests(unittest.TestCase):
+    """请求已完整发出后的超时与断连不再重发 POST。"""
+
+    def _open(self, account, directory):
+        with mock.patch.object(wb_proxy, "ACCOUNTS_DIR", directory):
+            return wb_proxy.open_upstream(
+                {"model": "deepseek-v4.1-flash",
+                 "messages": [{"role": "user", "content": "hi"}]},
+                target_realm="intl", lease=wb_proxy.SlotLease())
+
+    def test_a_silent_upstream_receives_the_post_once(self):
+        _SilentHandler.received = []
+        server = _SilentServer(("127.0.0.1", 0), _SilentHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                wb_settings.set_upstream_config(directory, {
+                    "header_timeout_seconds": 1, "idle_timeout_seconds": 1})
+                account = wb_accounts.Account(
+                    {"uid": "uid-silent", "accessToken": "t", "realm": "intl"},
+                    os.path.join(directory, "uid-silent.json"))
+                account.chat_base_url = lambda: base
+                old_pool = wb_proxy.POOL
+                wb_proxy.POOL = _single_account_pool(account)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        self._open(account, directory)
+                finally:
+                    wb_proxy.POOL = old_pool
+            self.assertEqual(len(_SilentHandler.received), 1,
+                             _SilentHandler.received)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_send_phase_failure_is_retried_on_the_same_account(self):
+        with tempfile.TemporaryDirectory() as directory:
+            account = wb_accounts.Account(
+                {"uid": "uid-send", "accessToken": "t", "realm": "intl"},
+                os.path.join(directory, "uid-send.json"))
+            calls = []
+            response = _NullResponse()
+
+            def fake_urlopen(req, timeout=30, proxy=""):
+                calls.append(req)
+                if len(calls) == 1:
+                    raise urllib.error.URLError(socket.timeout("timed out"))
+                return response
+
+            old_pool, old_urlopen = wb_proxy.POOL, wb_accounts.urlopen
+            wb_proxy.POOL = _single_account_pool(account)
+            wb_accounts.urlopen = fake_urlopen
+            try:
+                upstream, picked, _effort = self._open(account, directory)
+            finally:
+                wb_proxy.POOL = old_pool
+                wb_accounts.urlopen = old_urlopen
+            self.assertIs(upstream, response)
+            self.assertEqual(picked.uid, "uid-send")
+            self.assertEqual(len(calls), 2)
+
+    def test_the_phase_helpers_agree_with_urllib(self):
+        self.assertFalse(wb_upstream_pool.request_sent(
+            urllib.error.URLError(socket.timeout("timed out"))))
+        self.assertTrue(wb_upstream_pool.request_sent(TimeoutError("timed out")))
+        self.assertTrue(wb_upstream_pool.request_sent(
+            urllib.error.HTTPError("http://x", 504, "gateway timeout", {}, None)))
+        stale = ConnectionResetError("reset")
+        wb_upstream_pool.mark_send_phase(stale)
+        self.assertFalse(wb_upstream_pool.request_sent(stale))
 
 
 if __name__ == "__main__":

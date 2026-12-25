@@ -14,6 +14,7 @@ os.environ["ACCOUNTS_DIR"] = _startup_dir.name
 os.environ["WB_PROXY_USAGE_DIR"] = _startup_dir.name
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import wb_http as H
 import wb_proxy
 
 
@@ -95,6 +96,48 @@ class SlotAccountingTests(unittest.TestCase):
             wb_proxy.CHAT_SLOTS_AUTO = saved_auto
             wb_proxy.MAX_CONCURRENT_CHAT = saved_max
             wb_proxy._chat_slots = saved_slots
+
+
+class ChatSlotPairTests(unittest.TestCase):
+    """acquire 与 release 必须作用在同一个信号量对象上。"""
+
+    def setUp(self):
+        self.saved_slots = wb_proxy._chat_slots
+        self.saved_wait = wb_proxy.CHAT_SLOT_WAIT_SECONDS
+
+    def tearDown(self):
+        wb_proxy._chat_slots = self.saved_slots
+        wb_proxy.CHAT_SLOT_WAIT_SECONDS = self.saved_wait
+
+    def test_a_runtime_resize_during_an_in_flight_request_does_not_break_release(self):
+        wb_proxy._chat_slots = threading.BoundedSemaphore(1)
+        handler = H.Handler.__new__(H.Handler)
+
+        def operation():
+            # 面板保存运行时设置：整体换成更大的信号量，旧对象仍被本次请求持有。
+            wb_proxy._chat_slots = threading.BoundedSemaphore(8)
+            return "done"
+
+        ok, result = handler._with_chat_slot(operation)
+        self.assertTrue(ok)
+        self.assertEqual(result, "done")
+        acquired = 0
+        while wb_proxy._chat_slots.acquire(blocking=False):
+            acquired += 1
+        self.assertEqual(acquired, 8, "新信号量的许可被多还了一次")
+        for _ in range(acquired):
+            wb_proxy._chat_slots.release()
+
+    def test_a_full_slot_skips_the_operation(self):
+        wb_proxy._chat_slots = threading.BoundedSemaphore(1)
+        wb_proxy.CHAT_SLOT_WAIT_SECONDS = 0
+        wb_proxy._chat_slots.acquire()
+        handler = H.Handler.__new__(H.Handler)
+        called = []
+        ok, result = handler._with_chat_slot(lambda: called.append(1))
+        self.assertFalse(ok)
+        self.assertIsNone(result)
+        self.assertEqual(called, [])
 
 
 if __name__ == "__main__":

@@ -11,23 +11,39 @@ sys.path.insert(0, ROOT)
 import wb_identity  # noqa: E402
 
 
+class DesktopIdentityTest(unittest.TestCase):
+    def test_cn_desktop_headers_match_the_5132_client(self):
+        headers = wb_identity.build_identity_headers(
+            "workbuddy", "cn", "uid-1", "token-1")
+        self.assertEqual(headers["X-IDE-Version"], "5.13.2")
+        self.assertEqual(headers["X-Agent-Core"], "agent-cli")
+        self.assertEqual(headers["X-Feature-Module"], "")
+        self.assertEqual(headers["X-Requested-With"], "XMLHttpRequest")
+        self.assertEqual(
+            headers["User-Agent"],
+            "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0")
+        self.assertNotIn("X-Client-Version", headers)
+
+
 class VSCodeIdentityTest(unittest.TestCase):
     def test_headers_follow_the_codebuddy_plugin_shape(self):
         headers = wb_identity.build_identity_headers(
             "vscode", "intl", "uid-1", "token-1")
         self.assertEqual(headers["X-IDE-Type"], "VSCode")
-        self.assertEqual(headers["X-IDE-Version"], "1.145.1")
-        self.assertEqual(headers["X-Product-Version"], "4.12.39997873")
+        self.assertEqual(headers["X-IDE-Version"], "1.151.1")
+        self.assertEqual(headers["X-Product-Version"], "5.1.46889733")
         self.assertEqual(headers["X-Agent-Type"], "main")
         self.assertEqual(headers["X-Agent-Intent"], "craft")
+        self.assertEqual(headers["X-Agent-Purpose"], "conversation")
+        self.assertEqual(headers["X-Agent-Runtime"], "other")
+        self.assertEqual(headers["X-Agent-Core"], "agent-cli")
+        self.assertEqual(headers["X-Feature-Module"], "")
+        self.assertEqual(headers["X-Requested-With"], "XMLHttpRequest")
         self.assertEqual(headers["X-Env-ID"], "production")
         self.assertEqual(
             headers["User-Agent"],
-            "VSCode/%s CodeBuddy/%s" % (
-                headers["X-IDE-Version"], headers["X-Product-Version"]))
-        # 插件不定义 X-Agent-Purpose 与 X-Agent-Runtime：只在桌面 CLI 里出现。
-        self.assertNotIn("X-Agent-Purpose", headers)
-        self.assertNotIn("X-Agent-Runtime", headers)
+            "VSCode/1.151.1 CodeBuddy/5.1.46889733 Agent/CBC/%s"
+            % wb_identity.DEFAULT_VSCODE_HARNESS_VERSION)
 
 
 class CliIdentityTest(unittest.TestCase):
@@ -35,14 +51,19 @@ class CliIdentityTest(unittest.TestCase):
         headers = wb_identity.build_identity_headers(
             "cli", "intl", "uid-1", "token-1")
         self.assertEqual(headers["X-IDE-Type"], "CLI")
-        self.assertEqual(headers["X-IDE-Version"], "2.180.0")
+        self.assertEqual(headers["X-IDE-Version"], "2.191.9")
         self.assertEqual(headers["X-Agent-Type"], "main")
         self.assertEqual(headers["X-Agent-Purpose"], "conversation")
         self.assertEqual(headers["X-Agent-Runtime"], "other")
+        self.assertEqual(headers["X-Agent-Core"], "agent-cli")
+        self.assertEqual(headers["X-Feature-Module"], "cli_local")
+        self.assertEqual(headers["X-Requested-With"], "XMLHttpRequest")
+        self.assertEqual(headers["X-Client-Version"], "2.191.9")
+        self.assertEqual(headers["X-Client-Platform"], "windows")
+        self.assertEqual(headers["X-Client-Product"], "CodeBuddy")
         self.assertEqual(
             headers["User-Agent"],
-            "CLI/%s CodeBuddy/%s" % (
-                headers["X-IDE-Version"], headers["X-IDE-Version"]))
+            "CLI/2.191.9 CodeBuddy/2.191.9")
         # 官方 CLI 会按可用父跨度与 traceFlags 动态取值；下面只固定网关
         # 生成的根跨度形态，不声称与官方逐字节相同。
         trace = headers["X-B3-TraceId"]

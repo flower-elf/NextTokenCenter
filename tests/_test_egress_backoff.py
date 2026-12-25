@@ -345,8 +345,8 @@ class SwitchOnTests(_OpenUpstreamHarness):
             paid_cap.close()
 
         self.assertEqual(sent, [
-            ("deepseek-v4.1-flash-sg", first.uid, "deepseek-v4.1-flash-sg"),
-            ("deepseek-v4.1-flash-sg", second.uid, "deepseek-v4.1-flash-sg"),
+            ("deepseek-v4.1-flash-sg", first.uid, None),
+            ("deepseek-v4.1-flash-sg", second.uid, None),
         ])
         self.assertEqual(switch_attempts, [])
         self.assertEqual(response._wb_billed_model, "deepseek-v4.1-flash-sg")

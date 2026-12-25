@@ -2,6 +2,7 @@
 """
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -28,6 +29,7 @@ class PricingRefreshSettingTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-refresh-setting-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
 
     def test_default_is_five_minutes(self):
         self.assertEqual(wb_settings.pricing_refresh_minutes(self.dir), 5.0)
@@ -106,6 +108,7 @@ class PriceRefresherTests(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-refresher-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self._previous = wb_pricing.data_dir()
         wb_pricing.set_data_dir(self.dir)
         self._threads = []

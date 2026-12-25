@@ -20,8 +20,9 @@ from wb_sanitize import (
 )
 from wb_translate import (
     _anthropic_estimate_chat_tokens, _responses_usage, additional_tools_from_input,
-    aggregate_stream, anthropic_sse_frame, chat_to_messages, chat_to_response,
-    clean_chunk, clean_responses_frame, custom_tool_names, estimate_tokens,
+    aggregate_stream, anthropic_sse_frame, chat_to_completion, chat_to_messages,
+    chat_to_response, clean_chunk, clean_responses_frame, completion_chunk_from_chat,
+    completions_to_chat, custom_tool_names, estimate_tokens,
     follow_up_with_tool_results, heartbeat_frame, internal_calls_from_chat,
     iter_sse_lines, messages_to_chat, responses_to_chat, stream_messages_events,
     stream_responses_events, strip_data_prefix, sum_usage, upstream_error_text,
@@ -55,7 +56,10 @@ class ChatRoutes(object):
         all_tools = list(all_tools) if isinstance(all_tools, list) else []
         all_tools.extend(additional_tools_from_input(payload))
         custom_names = custom_tool_names(all_tools)
-        chat_req = responses_to_chat(payload)
+        try:
+            chat_req = responses_to_chat(payload)
+        except ValueError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
         ns_map = chat_req.pop("_namespace_map", None)
         if ns_map:
             if bool(chat_req.get("tools")) and is_dsh_payload(chat_req):
@@ -202,8 +206,9 @@ class ChatRoutes(object):
                 internal = holder.get("internal_calls") or []
                 if not internal:
                     break
-                if tools_withdrawn:
-                    # 工具已收回后模型仍发同名调用：再跟一轮只耗上游配额，直接以失败收尾。
+                if tools_withdrawn or rounds >= wb_webtools.round_limit_hard():
+                    # 工具已收回后模型仍发同名调用，或轮次超过硬上限：
+                    # 再跟一轮只耗上游配额，直接以失败收尾。
                     failure = "web tool rounds exceeded the limit"
                     holder["upstream_failure"] = failure
                     fail = holder.get("fail_frame")
@@ -293,7 +298,8 @@ class ChatRoutes(object):
             except Exception as exc:
                 wb_usage.record_error(model, 502, str(exc),
                              elapsed_ms=int((time.time() - t_start) * 1000),
-                             account=account.uid, key=self._key_id())
+                             account=account.uid, usage=getattr(exc, "usage", None),
+                             key=self._key_id())
                 return self._error(502, f"upstream stream error: {exc}")
             total_usage = sum_usage(total_usage, chat_obj.get("usage"))
             if first_at is None:
@@ -303,7 +309,7 @@ class ChatRoutes(object):
             calls = internal_calls_from_chat(chat_obj, web_tools=web_tools)
             if not calls:
                 break
-            if tools_withdrawn:
+            if tools_withdrawn or rounds >= wb_webtools.round_limit_hard():
                 wb_usage.record_error(model, 502, "web tool rounds exceeded the limit",
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              account=account.uid, key=self._key_id())
@@ -557,6 +563,12 @@ class ChatRoutes(object):
                                    "invalid_request_error")
         if path in ("/v1/responses", "/responses"):
             return self._handle_responses(payload)
+        completion = path in ("/v1/completions", "/completions")
+        if completion:
+            try:
+                payload = completions_to_chat(payload)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         model = payload.get("model") or "hy4-preview"
         t_start = time.time()
         try:
@@ -564,7 +576,8 @@ class ChatRoutes(object):
         except wb_channels.ChannelError as exc:
             return self._channel_error(model, exc, t_start)
         if wb_channels.provider(req_realm).name != wb_channels.WorkBuddyProvider.name:
-            return self._handle_channel_chat(payload, req_realm, public, t_start)
+            return self._handle_channel_chat(payload, req_realm, public, t_start,
+                                             completion=completion)
         # 诊断日志：客户端实际请求与转发内容。
         # 只记影响行为的开关，绝不记消息正文。
         dsh_request = bool(payload.get("tools")) and is_dsh_payload(payload)
@@ -654,10 +667,10 @@ class ChatRoutes(object):
                 if want_stream:
                     return self._chat_stream_response(
                         upstream, model, fp, account, t_start, effort=effort,
-                        tool_alias=tool_alias)
+                        tool_alias=tool_alias, completion=completion)
                 return self._chat_nonstream_response(
                     upstream, model, fp, account, t_start, effort=effort,
-                    tool_alias=tool_alias)
+                    tool_alias=tool_alias, completion=completion)
         finally:
             lease.release()
 
@@ -686,7 +699,7 @@ class ChatRoutes(object):
             return self._anthropic_error(exc.status, str(exc), exc.etype)
         return self._error(exc.status, str(exc), exc.etype)
 
-    def _handle_channel_chat(self, payload, realm, public, t_start):
+    def _handle_channel_chat(self, payload, realm, public, t_start, completion=False):
         """非 WorkBuddy 提供方的 Chat Completions：提供方自己组装上游请求体。"""
         model = public or "unknown"
         blocked = self._key_model_error(public)
@@ -713,14 +726,16 @@ class ChatRoutes(object):
             with upstream:
                 if want_stream:
                     return self._chat_stream_response(upstream, model, fp, account, t_start,
-                                                      effort=effort)
+                                                      effort=effort,
+                                                      completion=completion)
                 return self._chat_nonstream_response(upstream, model, fp, account, t_start,
-                                                     effort=effort)
+                                                     effort=effort,
+                                                     completion=completion)
         finally:
             lease.release()
 
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
-                              tool_alias=None):
+                              tool_alias=None, completion=False):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -748,6 +763,10 @@ class ChatRoutes(object):
 
             def write_chunk(payload):
                 nonlocal emitted, first_ms
+                if completion:
+                    payload = completion_chunk_from_chat(payload, model)
+                    if not payload:
+                        return
                 if first_ms is None:
                     first_ms = int((time.time() - t_start) * 1000)
                 emitted = True
@@ -816,6 +835,13 @@ class ChatRoutes(object):
                             if delta.get("reasoning_content"):
                                 streamed_text.append(delta["reasoning_content"])
                             piece = delta.get("content")
+                            if completion:
+                                # 文本补全没有工具协议：正文原样转发，只攒下来估算缺失的用量。
+                                if piece:
+                                    streamed_text.append(piece)
+                                if ch.get("finish_reason"):
+                                    saw_end = True
+                                continue
                             if piece:
                                 streamed_text.append(piece)
                                 # 扣住文本不发：模型可能把工具调用当普通文本打印出来，
@@ -911,12 +937,13 @@ class ChatRoutes(object):
             return
 
     def _chat_nonstream_response(self, upstream, model, fp, account, t_start, effort=None,
-                                 tool_alias=None):
+                                 tool_alias=None, completion=False):
         try:
             result = aggregate_stream(upstream, model, None)
         except Exception as exc:
             wb_usage.record_error(model, 502, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
-                         account=account.uid, key=self._key_id())
+                         account=account.uid, usage=getattr(exc, "usage", None),
+                         key=self._key_id())
             return self._error(502, f"upstream stream error: {exc}")
         wall = int((time.time() - t_start) * 1000)
         first_at = result.get("first_chunk_at")
@@ -928,4 +955,6 @@ class ChatRoutes(object):
                      elapsed_ms=wall, ttft_ms=first_ms,
                      gen_ms=(wall - first_ms) if first_ms is not None else None,
                      fp=fp, account=account.uid, key=self._key_id(), effort=effort)
+        if completion:
+            result = chat_to_completion(result, model)
         return self._json(200, result)

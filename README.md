@@ -26,7 +26,7 @@
 
 ## 快速开始
 
-需要 Python 3.12 或更新版本。你也可以直接使用 releases 里的绿色包，解压后运行 `start-wb-proxy.bat（Windows）`、`start-wb-proxy.sh（Linux）` 或 `start-wb-proxy.command（macOS）`。
+需要 Python 3.12 或更新版本。你也可以直接使用 releases 里的绿色包。绿色包内置 Windows 运行时，解压后运行 `start-wb-proxy.bat`。Linux 与 macOS 需要自备 Python 3.12+，先执行 `python -m pip install -r requirements.txt`，再运行 `start-wb-proxy.sh` 或 `start-wb-proxy.command`。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -59,6 +59,8 @@ docker compose up -d
 docker compose pull && docker compose up -d
 docker compose logs -f
 ```
+
+镜像是 `ghcr.io/flower-elf/nexttokencenter`，每个 Release 推送版本标签与 `latest`。
 
 `./accounts` 保存账号凭证和设置，`./usage` 保存用量记录，两个目录都要挂载。容器通过 `API_KEY` 环境变量设置 Key；没有设置时，网关自动生成并打印在日志里。
 
@@ -136,7 +138,7 @@ curl http://127.0.0.1:8788/v1/chat/completions \
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | /v1/chat/completions | Chat Completions，支持流式 |
-| POST | /v1/completions | 旧版补全 |
+| POST | /v1/completions | 旧版补全：prompt 转成一条 user 消息走 Chat，返回 text_completion 形状 |
 | POST | /v1/responses | Responses，支持流式与自定义工具 |
 | POST | /v1/messages | Anthropic Messages，默认关闭 |
 | GET | /v1/models | 模型列表 |
@@ -257,7 +259,7 @@ python tests/run_all.py
 python tests/_test_doc_style.py
 ```
 
-测试共有 182 个套件：165 个 Python 套件 + 17 个 JavaScript 套件。JavaScript 套件需要 Node.js 22 或更新版本。
+测试共有 186 个套件：169 个 Python 套件 + 17 个 JavaScript 套件。JavaScript 套件需要 Node.js 22 或更新版本。
 
 提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，文档写作遵守 [project-rule.md](project-rule.md)。本项目使用 MIT 许可证，详见 [LICENSE](LICENSE)。
 

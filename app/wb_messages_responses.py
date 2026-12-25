@@ -663,6 +663,7 @@ def _messages_stream(handler, upstream, model, custom_names, request_meta, chat_
             handler.wfile.write(frame)
         handler.wfile.flush()
         rounds = 0
+        tools_withdrawn = False
         while True:
             holder.pop("internal_calls", None)
             holder.pop("suppress_completion", None)
@@ -677,7 +678,20 @@ def _messages_stream(handler, upstream, model, custom_names, request_meta, chat_
             internal = holder.get("internal_calls") or []
             if not internal:
                 break
+            if tools_withdrawn:
+                # 工具已收回后模型仍发内部调用：再跟一轮只会继续消耗上游配额。
+                if total_usage:
+                    writer.usage = total_usage
+                _stream_aborted(handler, writer, model, fp, account, t_start, first_ms,
+                                "web tool rounds exceeded the limit")
+                return None
             rounds += 1
+            if rounds > P.wb_webtools.round_limit_hard():
+                if total_usage:
+                    writer.usage = total_usage
+                _stream_aborted(handler, writer, model, fp, account, t_start, first_ms,
+                                "web tool rounds exceeded the limit")
+                return None
             give_up = rounds > P.wb_webtools.MAX_WEB_ROUNDS
             try:
                 upstream.close()
@@ -686,6 +700,7 @@ def _messages_stream(handler, upstream, model, custom_names, request_meta, chat_
             upstream, account, _ = P.follow_up_with_tool_results(
                 internal, holder, model, session_key, t_start, drop_tools=give_up,
                 lease=lease)
+            tools_withdrawn = give_up
         if total_usage:
             writer.usage = total_usage
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -715,28 +730,36 @@ def _messages_nonstream(handler, upstream, model, custom_names, request_meta, ch
     sources = []
     rounds = 0
     web_tools = P.web_tools_active(chat_req)
+    # 多轮 follow-up 共用一份会话，否则第二轮起会把第一轮的搜索结果丢掉。
+    holder = {"base_messages": chat_req.get("messages"), "base_body": chat_req,
+              "realm": realm,
+              "web_sources": sources}
+    tools_withdrawn = False
     while True:
         try:
             chat_obj = P.aggregate_stream(upstream, model, None)
         except Exception as exc:
             _record_error(handler, model, 502, str(exc),
                           elapsed_ms=int((time.time() - t_start) * 1000),
-                          account=account.uid)
+                          account=account.uid, usage=getattr(exc, "usage", None))
             return handler._anthropic_error(502, "upstream stream error: %s" % exc)
         if tool_alias:
             P.restore_dsh_tool_names(chat_obj, tool_alias)
         calls = P.internal_calls_from_chat(chat_obj, web_tools=web_tools)
         if not calls:
             break
+        if tools_withdrawn or rounds >= P.wb_webtools.round_limit_hard():
+            # 工具已收回后仍出现内部调用，或轮次超过硬上限：再跟一轮只会继续消耗上游配额。
+            _record_error(handler, model, 502, "web tool rounds exceeded the limit",
+                          elapsed_ms=int((time.time() - t_start) * 1000),
+                          account=account.uid)
+            return handler._anthropic_error(502, "web tool rounds exceeded the limit")
         rounds += 1
         give_up = rounds > P.wb_webtools.MAX_WEB_ROUNDS
         try:
             upstream.close()
         except Exception:
             pass
-        holder = {"base_messages": chat_req.get("messages"), "base_body": chat_req,
-                  "realm": realm,
-                  "web_sources": sources}
         try:
             upstream, account, _ = P.follow_up_with_tool_results(
                 calls, holder, model, session_key, t_start, drop_tools=give_up,
@@ -746,6 +769,7 @@ def _messages_nonstream(handler, upstream, model, custom_names, request_meta, ch
                           elapsed_ms=int((time.time() - t_start) * 1000),
                           account=account.uid)
             return handler._anthropic_error(502, "web tool follow-up failed: %s" % exc)
+        tools_withdrawn = give_up
         sources = holder.get("web_sources") or sources
     wall = int((time.time() - t_start) * 1000)
     result = P.chat_to_response(chat_obj, model, custom_names, request_meta, namespace_map,

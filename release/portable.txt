@@ -26,6 +26,9 @@
 
 LICENSE
 
+# POSIX 用户自备解释器后要装依赖，安装命令在 README 与启动脚本里给出
+requirements.txt
+
 start-wb-proxy.bat
 start-wb-proxy.command
 start-wb-proxy.sh

@@ -1,6 +1,7 @@
 """测 API Key 整表保存的合并契约：只停用 deleted_api_key_ids 点名的 key，提交中省略的字段沿用原值。运行 python tests/_test_api_key_save_merge.py，无需网络。
 """
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,7 @@ class FakeRequest(object):
 class KeySaveMergeTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wb-keymerge-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         proxy.ACCOUNTS_DIR = self.dir
         proxy.API_KEY = None
         proxy.API_KEY_FILE_SET = False

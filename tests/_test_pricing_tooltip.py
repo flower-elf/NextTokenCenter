@@ -30,6 +30,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_pricing
 
@@ -54,6 +55,7 @@ def read_json(path):
 class PricingFixtureMixin(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="wb-tooltip-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         wb_pricing.set_data_dir(self.tmp)
         self.reload()
 
@@ -262,7 +264,7 @@ class RowDetailTests(PricingFixtureMixin):
                 break
         self.assertIsNotNone(pick, "出厂快照里没有带价的模型")
         # 一个还没有任何策略与时间线的数据目录 = 出厂快照兜底那条路径。
-        empty = tempfile.mkdtemp(prefix="wb-tooltip-empty-")
+        empty = temp_dir("wb-tooltip-empty-")
         wb_pricing.set_data_dir(empty)
         self.reload()
         cost = wb_pricing.cost_for_row(self.row(pick))
@@ -294,7 +296,7 @@ class RowDetailTests(PricingFixtureMixin):
         """按需补价（新模型首见即定价）走同一个 entry_for，来源也要写对。"""
         or_models = read_json(fixture("or_models.json"))
         by_norm = wb_pricing.index_openrouter(or_models)
-        empty = tempfile.mkdtemp(prefix="wb-tooltip-fresh-")
+        empty = temp_dir("wb-tooltip-fresh-")
         wb_pricing.set_data_dir(empty)
         self.reload()
         original = wb_pricing.live_index

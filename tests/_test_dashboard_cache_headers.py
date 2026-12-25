@@ -43,12 +43,16 @@ def check(label, ok, detail=""):
 
 
 port = life.free_port()
-work = tempfile.mkdtemp(prefix="dashcache_")
+# 临时目录随临时对象回收自动清理：套件被 run_all 中断时也不会留下整棵源码树副本。
+_WORK = tempfile.TemporaryDirectory(prefix="dashcache_")
+work = _WORK.name
 tree = os.path.join(work, "gateway")
 # 整棵源码树复制到临时目录（跳过测试和缓存）：网关从 __file__ 旁边读
 # app/web/index.html，只有副本才能随便改写、甚至删掉，去验 404 分支。
+# 本机运行数据与内置运行时一起跳过，副本里不含账号凭据与用量记录。
 shutil.copytree(ROOT, tree, ignore=shutil.ignore_patterns(
-    "__pycache__", ".git", ".github", "tests", ".test-artifacts"))
+    "__pycache__", ".git", ".github", "tests", ".test-artifacts",
+    "accounts", "usage", "catalog", "logs", "dist", "python"))
 store = os.path.join(work, "accounts")
 os.makedirs(store)
 settings_path = os.path.join(store, "settings.json")
@@ -222,7 +226,7 @@ try:
           b'"error"' in body and b"not found" in body, body[:120])
 finally:
     life.stop_managed(proc)
-    shutil.rmtree(work, ignore_errors=True)
+    _WORK.cleanup()
 
 print()
 print("SUMMARY: PASS=%d FAIL=%d" % (PASS, FAIL))

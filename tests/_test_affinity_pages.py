@@ -6,11 +6,11 @@
 """
 import os
 import sys
-import tempfile
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _isolated_dirs import temp_dir  # noqa: E402
 
 import wb_accounts
 
@@ -40,7 +40,7 @@ def credits(*days, remain=100):
 
 
 def make_pool(accounts, window=None):
-    directory = tempfile.mkdtemp(prefix="affinity-pages-")
+    directory = temp_dir("affinity-pages-")
     pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
     pool.accounts = accounts
     if window is not None:

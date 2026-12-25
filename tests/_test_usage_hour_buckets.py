@@ -13,18 +13,18 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
+from _isolated_dirs import temp_dir  # noqa: E402
 
 # 与 my_dump.py / _test_usage_day_buckets.py 同一把冻结时钟：窗口边界（本地
 # 午夜/整点）与 started/since 都从 time.time() 派生，不冻结就不可比。
 FROZEN = 1791445200.0
 
-_TMP = tempfile.mkdtemp(prefix="wb-hourbucket-")
+_TMP = temp_dir("wb-hourbucket-")
 USAGE_DIR = os.path.join(_TMP, "usage")
 ACCOUNTS_DIR = os.path.join(_TMP, "accounts")
 os.makedirs(USAGE_DIR, exist_ok=True)
